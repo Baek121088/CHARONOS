@@ -4,6 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="description" content="CHARONOS — 애니메이터를 위한 프레임 단위 영상 리뷰 및 2D 애니메이션 도구">
+<meta name="theme-color" content="#0a0a0a">
 <title>CHARONOS — Frame-Accurate Review &amp; 2D Animation Tool</title>
 <link rel="icon" type="image/png" href="favicon.png">
 <style>
@@ -16,620 +17,2176 @@
   --accent-glow: rgba(255, 255, 255, 0.10);
   --text: #f2f2f2;
   --text-muted: #9a9a9a;
+  --text-dim: #828282;
   --border: #2b2b2b;
-  --radius: 12px;
-  --font: -apple-system, BlinkMacSystemFont, "Segoe UI", "Malgun Gothic", "Apple SD Gothic Neo", Roboto, sans-serif;
-  --mono: "SF Mono", "Cascadia Code", "Fira Code", Consolas, monospace;
+  --hairline: rgba(255, 255, 255, 0.075);
+  --hairline-strong: rgba(255, 255, 255, 0.16);
+  --hairline-bright: rgba(255, 255, 255, 0.30);
+  --shadow: 0 28px 80px rgba(0, 0, 0, 0.62);
+  --shadow-soft: 0 14px 38px rgba(0, 0, 0, 0.42);
+  --ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --radius-sm: 8px;
+  --radius: 14px;
+  --radius-lg: 20px;
+  --container: 1180px;
+  --header-h: 64px;
+  --font: "Pretendard Variable", "Pretendard", "Segoe UI Variable Display", "Segoe UI", "Apple SD Gothic Neo", "Malgun Gothic", -apple-system, BlinkMacSystemFont, Roboto, sans-serif;
+  --mono: "SF Mono", "Cascadia Code", "JetBrains Mono", "Fira Code", Consolas, monospace;
 }
 
-*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+*, *::before, *::after {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
 
-html { scroll-behavior: smooth; background: var(--bg); }
+html {
+  scroll-behavior: smooth;
+  background: var(--bg);
+  color-scheme: dark;
+}
+
+html[lang="ko"] body {
+  word-break: keep-all;
+  overflow-wrap: break-word;
+}
 
 body {
   font-family: var(--font);
-  background: transparent;
+  background: var(--bg);
   color: var(--text);
   line-height: 1.7;
   -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
   overflow-x: hidden;
+  position: relative;
 }
 
-a { color: inherit; text-decoration: none; }
+/* Subtle studio optical field & film grain */
+body::before {
+  content: '';
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background:
+    radial-gradient(ellipse 75% 45% at 50% -10%, rgba(255, 255, 255, 0.055), transparent 70%),
+    radial-gradient(ellipse 55% 40% at 85% 35%, rgba(255, 255, 255, 0.02), transparent 70%);
+}
 
-.wordmark { color: var(--text); font-weight: 800; letter-spacing: 2px; }
+body::after {
+  content: '';
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  opacity: 0.032;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+  background-size: 180px 180px;
+}
 
-#particle-canvas {
+#ambient-canvas {
   position: fixed;
   inset: 0;
   width: 100%;
   height: 100%;
   pointer-events: none;
-  z-index: -1;
+  z-index: 0;
+}
+
+header, main, footer {
+  position: relative;
+  z-index: 1;
+}
+
+a {
+  color: inherit;
+  text-decoration: none;
+}
+
+img {
+  display: block;
+  max-width: 100%;
+}
+
+button {
+  font-family: inherit;
+  color: inherit;
+}
+
+.wordmark {
+  color: var(--text);
+  font-weight: 800;
+  letter-spacing: 0.18em;
+}
+
+.mono-num {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Skip link */
+.skip-link {
+  position: fixed;
+  top: -100px;
+  left: 16px;
+  z-index: 300;
+  background: var(--accent);
+  color: var(--bg);
+  padding: 10px 16px;
+  border-radius: var(--radius-sm);
+  font-size: 0.85rem;
+  font-weight: 600;
+  transition: top 0.2s var(--ease);
+}
+.skip-link:focus {
+  top: 16px;
+}
+
+/* Scroll progress playhead */
+.scroll-progress {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  z-index: 210;
+  transform: scaleX(0);
+  transform-origin: 0 50%;
+  background: linear-gradient(90deg, rgba(255, 255, 255, 0.2), var(--accent));
+  pointer-events: none;
+}
+
+/* Precision Frame Rail */
+.frame-rail {
+  position: fixed;
+  right: 22px;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 90;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 14px;
+  opacity: 0;
+  transition: opacity 0.45s var(--ease);
+  pointer-events: none;
+}
+.frame-rail.is-active {
+  opacity: 1;
+}
+.frame-rail__label {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 0.62rem;
+  letter-spacing: 0.14em;
+  color: var(--text-dim);
+  writing-mode: vertical-rl;
+  text-transform: uppercase;
+}
+.frame-rail__ticks {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  align-items: flex-end;
+}
+.frame-rail__tick {
+  display: block;
+  width: 6px;
+  height: 1px;
+  background: var(--hairline-strong);
+  transition: width 0.35s var(--ease), background 0.35s var(--ease);
+}
+.frame-rail__tick.is-current {
+  width: 22px;
+  background: var(--accent);
+}
+
+@media (max-width: 1240px) {
+  .frame-rail { display: none; }
 }
 
 /* Header */
 .header {
   position: sticky;
   top: 0;
-  z-index: 100;
-  background: rgba(10, 10, 10, 0.8);
-  backdrop-filter: blur(16px);
-  border-bottom: 1px solid var(--border);
+  z-index: 120;
+  background: rgba(10, 10, 10, 0.72);
+  backdrop-filter: blur(20px) saturate(140%);
+  -webkit-backdrop-filter: blur(20px) saturate(140%);
+  border-bottom: 1px solid var(--hairline);
+  transition: background 0.3s var(--ease), border-color 0.3s var(--ease);
+}
+
+.header.is-scrolled {
+  background: rgba(10, 10, 10, 0.88);
+  border-bottom-color: var(--hairline-strong);
 }
 
 .header__inner {
-  max-width: 1160px;
+  max-width: var(--container);
   margin: 0 auto;
   padding: 0 28px;
-  height: 60px;
+  height: var(--header-h);
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 20px;
 }
 
 .header__logo {
-  font-size: 1.25rem;
+  font-size: 1.05rem;
   display: inline-flex;
   align-items: center;
+  gap: 11px;
+  transition: opacity 0.2s var(--ease);
+}
+.header__logo:hover {
+  opacity: 0.9;
+}
+
+.header__logo-frame {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  padding: 2px;
+  background: var(--surface-raised);
+  border: 1px solid var(--hairline-strong);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
 }
 
 .header__logo-icon {
-  width: 30px;
-  height: 30px;
-  border-radius: 7px;
-  margin-right: 10px;
+  width: 100%;
+  height: 100%;
+  border-radius: 6px;
+  object-fit: cover;
 }
 
-.header__right { display: flex; align-items: center; gap: 28px; }
-.header__nav { display: flex; gap: 28px; }
+.header__right {
+  display: flex;
+  align-items: center;
+  gap: 24px;
+}
+
+.header__nav {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
 
 .header__nav a {
-  font-size: 0.85rem;
+  position: relative;
+  font-size: 0.84rem;
+  font-weight: 500;
   color: var(--text-muted);
-  transition: color 0.2s;
+  padding: 7px 12px;
+  border-radius: var(--radius-sm);
+  transition: color 0.25s var(--ease), background 0.25s var(--ease);
 }
-.header__nav a:hover { color: var(--text); }
+
+.header__nav a:hover,
+.header__nav a.is-active {
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.045);
+}
+
+.header__nav-ext {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.header__nav-ext svg {
+  opacity: 0.55;
+  transition: transform 0.25s var(--ease), opacity 0.25s var(--ease);
+}
+
+.header__nav-ext:hover svg {
+  opacity: 1;
+  transform: translate(1px, -1px);
+}
 
 .lang-toggle {
-  display: flex;
+  display: inline-flex;
   gap: 2px;
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: 7px;
+  border-radius: 9px;
   padding: 3px;
 }
 
 .lang-toggle button {
-  background: none;
+  background: transparent;
   border: none;
   color: var(--text-muted);
-  font-size: 0.75rem;
+  font-size: 0.72rem;
   font-weight: 600;
+  letter-spacing: 0.04em;
   padding: 5px 10px;
-  border-radius: 5px;
+  border-radius: 6px;
   cursor: pointer;
-  transition: all 0.15s;
-  font-family: inherit;
+  transition: background 0.2s var(--ease), color 0.2s var(--ease);
 }
 
-.lang-toggle button.active { background: var(--accent); color: #000; }
-.lang-toggle button:not(.active):hover { color: var(--text); background: var(--surface-raised); }
+.lang-toggle button.active {
+  background: var(--accent);
+  color: var(--bg);
+}
+
+.lang-toggle button:not(.active):hover {
+  color: var(--text);
+  background: var(--surface-raised);
+}
+
+.menu-toggle {
+  display: none;
+  width: 36px;
+  height: 36px;
+  border-radius: 9px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  color: var(--text);
+  transition: background 0.2s var(--ease), border-color 0.2s var(--ease);
+}
+.menu-toggle:hover {
+  background: var(--surface-raised);
+  border-color: var(--hairline-strong);
+}
+
+.mobile-nav {
+  display: none;
+  border-top: 1px solid var(--hairline);
+  background: rgba(10, 10, 10, 0.96);
+  backdrop-filter: blur(20px);
+  padding: 14px 20px 18px;
+}
+.mobile-nav.is-open {
+  display: block;
+}
+.mobile-nav__links {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.mobile-nav__links a {
+  padding: 11px 12px;
+  border-radius: var(--radius-sm);
+  font-size: 0.92rem;
+  color: var(--text-muted);
+  transition: background 0.2s var(--ease), color 0.2s var(--ease);
+}
+.mobile-nav__links a:hover {
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--text);
+}
+
+/* Shared Section Container */
+.section-anchor {
+  scroll-margin-top: 84px;
+}
 
 /* Hero */
 .hero {
-  max-width: 1160px;
+  max-width: var(--container);
   margin: 0 auto;
-  padding: 110px 28px 70px;
+  padding: 68px 28px 84px;
+}
+
+.hero__top {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(240px, 0.65fr);
+  gap: 48px;
+  align-items: end;
 }
 
 .hero__title {
-  font-size: clamp(2.2rem, 5.5vw, 3.5rem);
+  font-size: clamp(2.45rem, 5.2vw, 4.15rem);
   font-weight: 800;
-  letter-spacing: -1.2px;
-  line-height: 1.15;
-  margin-bottom: 18px;
-  max-width: 800px;
-}
-
-.hero__title span {
-  background: linear-gradient(135deg, #ffffff, #8f8f8f);
+  letter-spacing: -0.04em;
+  line-height: 1.08;
+  text-wrap: balance;
+  background: linear-gradient(180deg, #ffffff 0%, #eaeaea 55%, #a8a8a8 100%);
   -webkit-background-clip: text;
   -webkit-text-fill-color: transparent;
   background-clip: text;
 }
 
 .hero__tagline {
-  font-size: clamp(0.95rem, 2vw, 1.1rem);
+  margin-top: 24px;
+  font-size: clamp(0.98rem, 1.6vw, 1.1rem);
   color: var(--text-muted);
   max-width: 580px;
-  margin-bottom: 32px;
+  line-height: 1.82;
 }
 
-.hero__actions { display: flex; gap: 14px; flex-wrap: wrap; }
+.hero__actions {
+  margin-top: 34px;
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+  align-items: center;
+}
 
+.hero__specs {
+  border-left: 1px solid var(--hairline);
+  padding-left: 26px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding-bottom: 4px;
+}
+
+.hero__spec-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.hero__spec-key {
+  font-size: 0.72rem;
+  color: var(--text-dim);
+  letter-spacing: 0.03em;
+}
+
+.hero__spec-val {
+  font-size: 0.88rem;
+  font-weight: 600;
+  color: var(--text);
+  letter-spacing: -0.01em;
+}
+
+/* Buttons */
 .btn {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  padding: 12px 28px;
-  border-radius: 8px;
-  font-size: 0.95rem;
+  justify-content: center;
+  gap: 9px;
+  padding: 13px 26px;
+  border-radius: 10px;
+  font-size: 0.9rem;
   font-weight: 600;
+  letter-spacing: -0.005em;
   border: 1px solid transparent;
   cursor: pointer;
-  transition: all 0.2s;
-  font-family: inherit;
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+  transition:
+    transform 0.3s var(--ease),
+    box-shadow 0.3s var(--ease),
+    background 0.3s var(--ease),
+    border-color 0.3s var(--ease),
+    color 0.3s var(--ease);
 }
 
-.btn--primary { background: var(--accent); color: #000; position: relative; overflow: hidden; }
-.btn--primary:hover { background: var(--accent-hover); transform: translateY(-1px); box-shadow: 0 8px 24px var(--accent-glow); }
+.btn:active {
+  transform: scale(0.98);
+}
+
+.btn svg {
+  flex-shrink: 0;
+  transition: transform 0.3s var(--ease);
+}
+
+.btn--primary {
+  background: var(--accent);
+  color: var(--bg);
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.75) inset,
+    0 12px 28px rgba(0, 0, 0, 0.45);
+}
+
 .btn--primary::after {
   content: '';
   position: absolute;
-  top: 0; left: -100%;
-  width: 60%; height: 100%;
-  background: linear-gradient(90deg, transparent, rgba(0,0,0,0.12), transparent);
-  transform: skewX(-20deg);
-  transition: left 0.6s;
+  top: 0;
+  left: -120%;
+  width: 60%;
+  height: 100%;
+  background: linear-gradient(90deg, transparent, rgba(0, 0, 0, 0.09), transparent);
+  transform: skewX(-22deg);
+  transition: left 0.75s var(--ease);
 }
-.btn--primary:hover::after { left: 140%; }
 
-.btn--ghost { background: transparent; border-color: var(--border); color: var(--text); }
-.btn--ghost:hover { background: var(--surface-raised); }
+.btn--primary:hover {
+  background: var(--accent-hover);
+  transform: translateY(-2px);
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.9) inset,
+    0 16px 36px rgba(255, 255, 255, 0.11),
+    0 14px 32px rgba(0, 0, 0, 0.52);
+}
 
-.hero__visual {
-  margin-top: 52px;
-  border-radius: var(--radius);
-  background: linear-gradient(135deg, var(--surface) 0%, var(--surface-raised) 100%);
-  border: 1px solid var(--border);
-  aspect-ratio: 16 / 9;
+.btn--primary:hover::after {
+  left: 150%;
+}
+
+.btn--primary:hover svg {
+  transform: translateY(1.5px);
+}
+
+.btn--ghost {
+  background: rgba(255, 255, 255, 0.025);
+  border-color: var(--hairline-strong);
+  color: var(--text);
+}
+
+.btn--ghost:hover {
+  background: rgba(255, 255, 255, 0.065);
+  border-color: var(--hairline-bright);
+  transform: translateY(-2px);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.36);
+}
+
+/* Hero Studio Viewport Stage */
+.hero__stage {
+  margin-top: 48px;
+  border-radius: var(--radius-lg);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.03) 0%, rgba(255, 255, 255, 0.008) 100%), var(--surface);
+  border: 1px solid var(--hairline-strong);
+  box-shadow:
+    var(--shadow),
+    0 1px 0 rgba(255, 255, 255, 0.08) inset;
+  overflow: hidden;
+  position: relative;
+}
+
+.hero__stage-bar {
   display: flex;
   align-items: center;
-  justify-content: center;
-  position: relative;
-  overflow: hidden;
-  padding: 28px;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 18px;
+  border-bottom: 1px solid var(--hairline);
+  background: rgba(10, 10, 10, 0.55);
+  font-size: 0.74rem;
+  color: var(--text-muted);
 }
 
-.hero__visual::before {
+.hero__stage-meta {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-width: 0;
+}
+
+.hero__stage-dots {
+  display: inline-flex;
+  gap: 6px;
+}
+
+.hero__stage-dots span {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.14);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.hero__stage-title {
+  font-family: var(--mono);
+  font-size: 0.72rem;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hero__stage-readout {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 0.72rem;
+  color: var(--text-dim);
+}
+
+.hero__stage-zoom {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--hairline);
+  border-radius: 6px;
+  padding: 4px 10px;
+  font-size: 0.72rem;
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: background 0.2s var(--ease), color 0.2s var(--ease), border-color 0.2s var(--ease);
+}
+
+.hero__stage-zoom:hover {
+  background: rgba(255, 255, 255, 0.09);
+  border-color: var(--hairline-strong);
+  color: var(--text);
+}
+
+.hero__stage-frame {
+  position: relative;
+  padding: 26px;
+  background:
+    radial-gradient(circle at 50% 0%, rgba(255, 255, 255, 0.055), transparent 55%),
+    var(--bg);
+  overflow: hidden;
+}
+
+/* Registration field ticks */
+.hero__stage-frame::before {
   content: '';
   position: absolute;
   inset: 0;
-  background:
-    radial-gradient(circle at 30% 50%, rgba(255,255,255,0.10) 0%, transparent 50%),
-    radial-gradient(circle at 70% 50%, rgba(255,255,255,0.06) 0%, transparent 50%);
-  opacity: 0.6;
-  animation: heroGlow 4s ease-in-out infinite;
+  background-image:
+    linear-gradient(to right, rgba(255, 255, 255, 0.03) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(255, 255, 255, 0.03) 1px, transparent 1px);
+  background-size: 56px 56px;
+  -webkit-mask-image: radial-gradient(ellipse at center, #000 10%, transparent 78%);
+  mask-image: radial-gradient(ellipse at center, #000 10%, transparent 78%);
+  pointer-events: none;
+}
+
+.hero__preview-wrap {
+  position: relative;
+  z-index: 1;
+  border-radius: 10px;
+  overflow: hidden;
+  border: 1px solid var(--hairline-strong);
+  box-shadow: 0 32px 84px rgba(0, 0, 0, 0.78);
+  cursor: zoom-in;
+  transform: translate3d(0, var(--hero-shift, 0px), 0) scale(var(--hero-scale, 1));
+  will-change: transform;
+  transition: border-color 0.3s var(--ease);
+}
+
+.hero__preview-wrap:hover {
+  border-color: var(--hairline-bright);
 }
 
 .hero__preview {
-  position: relative;
-  z-index: 1;
-  max-width: 100%;
-  max-height: 100%;
-  border-radius: 8px;
-  box-shadow: 0 20px 80px rgba(0,0,0,0.6), 0 0 0 1px var(--border), 0 0 60px rgba(255,255,255,0.05);
+  width: 100%;
+  height: auto;
+  display: block;
 }
 
-/* Sections */
-.section { max-width: 1160px; margin: 0 auto; padding: 70px 28px; }
-.section__title { font-size: clamp(1.3rem, 2.5vw, 1.75rem); font-weight: 700; margin-bottom: 10px; letter-spacing: -0.4px; }
-.section__subtitle { color: var(--text-muted); max-width: 560px; margin-bottom: 40px; }
-
-.feature-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; }
-.feature-card {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  padding: 28px 24px;
-  transition: border-color 0.2s, transform 0.2s;
+.hero__stage-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 11px 18px;
+  border-top: 1px solid var(--hairline);
+  background: rgba(10, 10, 10, 0.55);
+  font-size: 0.75rem;
+  color: var(--text-dim);
 }
-.feature-card:hover { border-color: #555; transform: translateY(-2px); }
-.feature-card__icon { font-size: 1.6rem; margin-bottom: 14px; display: block; filter: grayscale(1); }
-.feature-card__title { font-size: 1rem; font-weight: 600; margin-bottom: 6px; }
-.feature-card__desc { font-size: 0.85rem; color: var(--text-muted); line-height: 1.65; }
-.feature-card__list { margin-top: 10px; padding-left: 0; list-style: none; }
-.feature-card__list li { font-size: 0.82rem; color: var(--text-muted); padding: 2px 0 2px 14px; position: relative; }
-.feature-card__list li::before { content: '·'; position: absolute; left: 0; color: var(--accent); }
 
-/* Philosophy */
-.philosophy { border-top: 1px solid var(--border); padding: 80px 28px; }
-.philosophy__inner { max-width: 1160px; margin: 0 auto; display: grid; grid-template-columns: 1fr 1fr; gap: 60px; align-items: start; }
-.philosophy__label { font-size: 0.75rem; text-transform: uppercase; letter-spacing: 1px; color: var(--text-muted); margin-bottom: 16px; font-weight: 600; }
-.philosophy__heading { font-size: clamp(1.4rem, 3vw, 2rem); font-weight: 700; line-height: 1.3; letter-spacing: -0.5px; margin-bottom: 20px; }
-.philosophy__text { color: var(--text-muted); line-height: 1.8; margin-bottom: 16px; }
-.philosophy__future { margin-top: 28px; padding-top: 24px; border-top: 1px solid var(--border); }
-.philosophy__future-label { font-size: 0.75rem; text-transform: uppercase; letter-spacing: 1px; color: var(--text-muted); margin-bottom: 12px; font-weight: 600; }
-.philosophy__future ul { list-style: none; padding: 0; }
-.philosophy__future li { font-size: 0.88rem; color: var(--text-muted); padding: 5px 0 5px 18px; position: relative; }
-.philosophy__future li::before { content: '→'; position: absolute; left: 0; color: var(--accent); }
+.hero__stage-caption {
+  color: var(--text-muted);
+}
 
-/* Download */
-.download { padding: 70px 28px; }
-.download__box {
-  max-width: 800px;
+/* Section Headers */
+.section {
+  max-width: var(--container);
   margin: 0 auto;
-  background: var(--surface);
-  border: 1px solid var(--border);
+  padding: 104px 28px;
+}
+
+.section--bordered {
+  border-top: 1px solid var(--hairline);
+}
+
+.section__head {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 32px;
+  align-items: end;
+  margin-bottom: 52px;
+}
+
+.section__title {
+  font-size: clamp(1.6rem, 3.1vw, 2.35rem);
+  font-weight: 700;
+  letter-spacing: -0.035em;
+  line-height: 1.18;
+  text-wrap: balance;
+}
+
+.section__subtitle {
+  color: var(--text-muted);
+  font-size: 0.96rem;
+  line-height: 1.8;
+  max-width: 520px;
+  justify-self: end;
+}
+
+/* Architectural Studio Bento Grid */
+.bento-grid {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.feature-card {
+  --mx: 50%;
+  --my: 0%;
+  grid-column: span 4;
+  background:
+    radial-gradient(420px circle at var(--mx) var(--my), rgba(255, 255, 255, 0.055), transparent 55%),
+    linear-gradient(180deg, rgba(255, 255, 255, 0.025) 0%, transparent 40%),
+    var(--surface);
+  border: 1px solid var(--hairline);
   border-radius: var(--radius);
-  padding: 48px 40px;
+  padding: 30px 28px;
+  position: relative;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 20px;
+  transition: border-color 0.35s var(--ease), transform 0.35s var(--ease), box-shadow 0.35s var(--ease);
+}
+
+.feature-card--wide {
+  grid-column: span 6;
+  padding: 34px 32px;
+}
+
+.feature-card::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.3), transparent);
+  opacity: 0;
+  transition: opacity 0.35s var(--ease);
+}
+
+.feature-card:hover {
+  border-color: var(--hairline-strong);
+  transform: translateY(-3px);
+  box-shadow: var(--shadow-soft);
+}
+
+.feature-card:hover::before {
+  opacity: 1;
+}
+
+.feature-card__top {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.feature-card__icon {
+  width: 42px;
+  height: 42px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid var(--hairline-strong);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent);
+  transition: background 0.3s var(--ease), border-color 0.3s var(--ease);
+}
+
+.feature-card:hover .feature-card__icon {
+  background: rgba(255, 255, 255, 0.075);
+  border-color: var(--hairline-bright);
+}
+
+.feature-card__title {
+  font-size: 1.08rem;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  color: var(--text);
+}
+
+.feature-card--wide .feature-card__title {
+  font-size: 1.2rem;
+}
+
+.feature-card__desc {
+  font-size: 0.88rem;
+  color: var(--text-muted);
+  line-height: 1.72;
+}
+
+.feature-card__desc--sub {
+  margin-top: 6px;
+  font-size: 0.83rem;
+  color: var(--text-dim);
+}
+
+.feature-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  list-style: none;
+}
+
+.feature-chips li {
+  font-size: 0.77rem;
+  color: var(--text-muted);
+  padding: 5px 11px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--hairline);
+  transition: border-color 0.25s var(--ease), color 0.25s var(--ease);
+}
+
+.feature-card:hover .feature-chips li {
+  border-color: var(--hairline-strong);
+  color: var(--text);
+}
+
+/* Micro-visual inside Frame-Accurate card */
+.mini-ruler {
+  margin-top: 6px;
+  padding: 14px 16px;
+  border-radius: 10px;
+  background: rgba(10, 10, 10, 0.65);
+  border: 1px solid var(--hairline);
+}
+
+.mini-ruler__head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 0.68rem;
+  color: var(--text-dim);
+  margin-bottom: 10px;
+}
+
+.mini-ruler__head strong {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.mini-ruler__track {
+  position: relative;
+  height: 22px;
+  background: repeating-linear-gradient(
+    90deg,
+    rgba(255, 255, 255, 0.18) 0 1px,
+    transparent 1px 10px
+  );
+  border-top: 1px solid var(--hairline);
+}
+
+.mini-ruler__head-pin {
+  position: absolute;
+  top: -3px;
+  left: 38%;
+  width: 2px;
+  height: 26px;
+  background: var(--accent);
+  box-shadow: 0 0 12px rgba(255, 255, 255, 0.55);
+  transition: left 0.45s var(--ease);
+}
+
+.feature-card:hover .mini-ruler__head-pin {
+  left: 62%;
+}
+
+/* Interactive A/B wipe preview inside A/B card */
+.mini-compare {
+  margin-top: 4px;
+  border-radius: 10px;
+  border: 1px solid var(--hairline);
+  background: rgba(10, 10, 10, 0.65);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.mini-compare__bar {
+  position: relative;
+  height: 26px;
+  border-radius: 6px;
+  overflow: hidden;
+  border: 1px solid var(--hairline);
+  display: flex;
+  font-family: var(--mono);
+  font-size: 0.68rem;
+  letter-spacing: 0.08em;
+}
+
+.mini-compare__a {
+  width: 50%;
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--text);
+  display: flex;
+  align-items: center;
+  padding-left: 10px;
+  transition: width 0.5s var(--ease);
+}
+
+.mini-compare__b {
+  flex: 1;
+  background: rgba(255, 255, 255, 0.02);
+  color: var(--text-dim);
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding-right: 10px;
+}
+
+.mini-compare__divider {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 1px;
+  background: var(--accent);
+  box-shadow: 0 0 10px rgba(255, 255, 255, 0.5);
+  transition: left 0.5s var(--ease);
+}
+
+.feature-card:hover .mini-compare__a {
+  width: 64%;
+}
+.feature-card:hover .mini-compare__divider {
+  left: 64%;
+}
+
+/* Philosophy Section + Interactive Onion-Skin Scrubber */
+.philosophy {
+  border-top: 1px solid var(--hairline);
+}
+
+.philosophy__inner {
+  max-width: var(--container);
+  margin: 0 auto;
+  padding: 108px 28px;
+  display: grid;
+  grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
+  gap: 68px;
+  align-items: center;
+}
+
+.philosophy__heading {
+  font-size: clamp(1.65rem, 3.2vw, 2.35rem);
+  font-weight: 700;
+  line-height: 1.2;
+  letter-spacing: -0.035em;
+  margin-bottom: 22px;
+  text-wrap: balance;
+}
+
+.philosophy__text {
+  color: var(--text-muted);
+  font-size: 0.96rem;
+  line-height: 1.85;
+  margin-bottom: 16px;
+}
+
+.philosophy__future {
+  margin-top: 32px;
+  padding-top: 26px;
+  border-top: 1px solid var(--hairline);
+}
+
+.philosophy__future-label {
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--text);
+  margin-bottom: 14px;
+}
+
+.philosophy__future ul {
+  list-style: none;
+  display: grid;
+  gap: 9px;
+}
+
+.philosophy__future li {
+  font-size: 0.88rem;
+  color: var(--text-muted);
+  padding-left: 18px;
+  position: relative;
+}
+
+.philosophy__future li::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 0.68em;
+  width: 8px;
+  height: 1px;
+  background: var(--accent);
+  opacity: 0.65;
+}
+
+/* Interactive Onion-Skin Exposure Stage */
+.scrubber {
+  position: relative;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--hairline-strong);
+  background:
+    radial-gradient(circle at 50% 42%, rgba(255, 255, 255, 0.05), transparent 62%),
+    var(--surface);
+  box-shadow: var(--shadow);
+  overflow: hidden;
+  user-select: none;
+  touch-action: pan-y;
+}
+
+.scrubber__top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 13px 18px;
+  border-bottom: 1px solid var(--hairline);
+  background: rgba(10, 10, 10, 0.55);
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 0.72rem;
+  color: var(--text-muted);
+}
+
+.scrubber__tc {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.scrubber__stage {
+  position: relative;
+  aspect-ratio: 16 / 10;
+  background-image:
+    linear-gradient(to right, rgba(255, 255, 255, 0.04) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(255, 255, 255, 0.04) 1px, transparent 1px);
+  background-size: 12.5% 20%;
+  cursor: ew-resize;
+  overflow: hidden;
+}
+
+.scrubber__svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.scrubber__playhead {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: var(--playhead, 42%);
+  width: 1px;
+  background: var(--accent);
+  box-shadow: 0 0 18px rgba(255, 255, 255, 0.65);
+  pointer-events: none;
+}
+
+.scrubber__playhead::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: -4px;
+  width: 9px;
+  height: 7px;
+  background: var(--accent);
+  clip-path: polygon(0 0, 100% 0, 50% 100%);
+}
+
+.scrubber__bottom {
+  padding: 14px 18px 16px;
+  border-top: 1px solid var(--hairline);
+  background: rgba(10, 10, 10, 0.62);
+}
+
+.scrubber__ticks {
+  display: flex;
+  justify-content: space-between;
+  margin-bottom: 8px;
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 0.66rem;
+  color: var(--text-dim);
+}
+
+.scrubber__track {
+  position: relative;
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+
+.scrubber__fill {
+  height: 100%;
+  width: var(--playhead, 42%);
+  background: var(--accent);
+  opacity: 0.85;
+}
+
+.scrubber__hint {
+  margin-top: 10px;
+  font-size: 0.74rem;
+  color: var(--text-dim);
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+/* Download Section */
+.download {
+  border-top: 1px solid var(--hairline);
+  padding: 104px 28px;
+}
+
+.download__box {
+  max-width: var(--container);
+  margin: 0 auto;
+  background:
+    radial-gradient(ellipse 65% 80% at 15% 0%, rgba(255, 255, 255, 0.06), transparent 60%),
+    var(--surface);
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow), 0 1px 0 rgba(255, 255, 255, 0.07) inset;
+  padding: 52px;
   position: relative;
   overflow: hidden;
 }
-.download__box::before {
-  content: '';
-  position: absolute;
-  top: -50%; left: -10%;
-  width: 120%; height: 200%;
-  background: radial-gradient(ellipse at center, rgba(255,255,255,0.06) 0%, transparent 60%);
-  pointer-events: none;
+
+.download__grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(280px, 0.85fr);
+  gap: 52px;
+  align-items: center;
 }
+
+.download__brand {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  margin-bottom: 20px;
+}
+
 .download__icon {
-  width: 60px; height: 60px;
-  background: var(--surface-raised);
+  width: 56px;
+  height: 56px;
   border-radius: 14px;
-  display: flex; align-items: center; justify-content: center;
-  margin-bottom: 20px; position: relative;
-  animation: downloadBounce 3s ease-in-out infinite;
+  background: var(--surface-raised);
+  border: 1px solid var(--hairline-strong);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.45);
 }
-.download__icon img { width: 40px; height: 40px; border-radius: 9px; }
-.download__title { font-size: 1.6rem; font-weight: 700; margin-bottom: 8px; }
-.download__desc { color: var(--text-muted); margin-bottom: 28px; }
-.download__meta { display: flex; gap: 20px; margin-bottom: 24px; flex-wrap: wrap; }
-.download__meta-item { display: flex; flex-direction: column; gap: 3px; }
-.download__meta-label { font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.5px; color: var(--text-muted); }
-.download__meta-value { font-size: 0.85rem; font-weight: 500; }
+
+.download__icon img {
+  width: 38px;
+  height: 38px;
+  border-radius: 9px;
+}
+
+.download__title {
+  font-size: clamp(1.5rem, 2.8vw, 2rem);
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  line-height: 1.2;
+}
+
+.download__desc {
+  color: var(--text-muted);
+  font-size: 0.94rem;
+  margin-bottom: 28px;
+  line-height: 1.75;
+}
+
+.download__actions {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.download__ledger {
+  background: rgba(10, 10, 10, 0.55);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius);
+  padding: 8px 22px;
+}
+
+.download__row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 16px;
+  padding: 14px 0;
+  border-bottom: 1px solid var(--hairline);
+  font-size: 0.85rem;
+}
+
+.download__row:last-child {
+  border-bottom: none;
+}
+
+.download__meta-label {
+  color: var(--text-dim);
+  font-size: 0.8rem;
+  flex-shrink: 0;
+}
+
+.download__meta-value {
+  color: var(--text);
+  font-weight: 500;
+  text-align: right;
+}
+
+.download__meta-value--mono {
+  font-family: var(--mono);
+  font-size: 0.8rem;
+}
+
 .download__warning {
-  margin-top: 24px; padding: 14px 18px;
-  background: rgba(255,255,255,0.04);
-  border: 1px solid var(--border);
-  border-radius: 8px; text-align: left; font-size: 0.8rem; color: var(--text-muted);
+  margin-top: 34px;
+  padding: 16px 20px;
+  background: rgba(10, 10, 10, 0.52);
+  border: 1px solid var(--hairline);
+  border-radius: 10px;
+  display: flex;
+  align-items: flex-start;
+  gap: 13px;
+  font-size: 0.82rem;
+  color: var(--text-muted);
+  line-height: 1.7;
 }
-.download__warning strong { color: var(--accent); }
 
-/* License */
-.license { padding: 60px 28px; border-top: 1px solid var(--border); }
-.license__inner { max-width: 800px; margin: 0 auto; }
-.license__title { font-size: 1.3rem; font-weight: 700; margin-bottom: 8px; }
-.license__desc { color: var(--text-muted); margin-bottom: 20px; line-height: 1.8; }
-.license__list { list-style: none; padding: 0; display: grid; grid-template-columns: 1fr 1fr; gap: 8px 24px; }
-.license__list li { font-size: 0.85rem; color: var(--text-muted); padding: 4px 0 4px 16px; position: relative; }
-.license__list li::before { content: '✓'; position: absolute; left: 0; color: var(--accent); }
-.license__third-party { margin-top: 24px; padding-top: 20px; border-top: 1px solid var(--border); font-size: 0.82rem; color: var(--text-muted); line-height: 1.7; }
+.download__warning svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+  color: var(--accent);
+  opacity: 0.85;
+}
 
-/* Note */
-.note { padding: 60px 28px 80px; border-top: 1px solid var(--border); }
-.note__inner { max-width: 700px; margin: 0 auto; }
-.note__label { font-size: 0.75rem; text-transform: uppercase; letter-spacing: 1px; color: var(--text-muted); margin-bottom: 16px; font-weight: 600; }
-.note__text { color: var(--text-muted); line-height: 1.9; margin-bottom: 16px; }
-.note__text em { color: var(--text); font-style: normal; font-weight: 500; }
-.note__signoff { margin-top: 24px; padding-top: 20px; border-top: 1px solid var(--border); font-size: 0.9rem; color: var(--text-muted); }
+.download__warning strong {
+  color: var(--text);
+  font-weight: 600;
+}
+
+/* License & Developer Note Editorial Pair */
+.closing {
+  border-top: 1px solid var(--hairline);
+  padding: 96px 28px;
+}
+
+.closing__grid {
+  max-width: var(--container);
+  margin: 0 auto;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 64px;
+  align-items: start;
+}
+
+.license__title,
+.note__title {
+  font-size: 1.35rem;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  margin-bottom: 12px;
+}
+
+.license__desc {
+  color: var(--text-muted);
+  font-size: 0.92rem;
+  margin-bottom: 22px;
+  line-height: 1.8;
+}
+
+.license__list {
+  list-style: none;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px 20px;
+}
+
+.license__list li {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  font-size: 0.86rem;
+  color: var(--text-muted);
+  line-height: 1.55;
+}
+
+.license__list svg {
+  flex-shrink: 0;
+  margin-top: 3px;
+  color: var(--accent);
+  opacity: 0.85;
+}
+
+.license__third-party {
+  margin-top: 24px;
+  padding-top: 20px;
+  border-top: 1px solid var(--hairline);
+  font-size: 0.81rem;
+  color: var(--text-dim);
+  line-height: 1.75;
+}
+
+.note-card {
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.02), transparent 50%), var(--surface);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius);
+  padding: 34px 32px;
+  position: relative;
+}
+
+.note__text {
+  color: var(--text-muted);
+  font-size: 0.95rem;
+  line-height: 1.9;
+}
+
+.note__text em {
+  color: var(--text);
+  font-style: normal;
+  font-weight: 600;
+}
+
+.note__signoff {
+  margin-top: 24px;
+  padding-top: 20px;
+  border-top: 1px solid var(--hairline);
+  font-size: 0.88rem;
+  color: var(--text-muted);
+  line-height: 1.75;
+}
 
 /* Footer */
-.footer { border-top: 1px solid var(--border); padding: 40px 28px; }
-.footer__inner { max-width: 1160px; margin: 0 auto; display: flex; flex-direction: column; gap: 20px; }
-.footer__top { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 16px; }
-.footer__brand { font-size: 1rem; display: inline-flex; align-items: center; }
-.footer__brand-icon { width: 26px; height: 26px; border-radius: 6px; margin-right: 8px; }
-.footer__links { display: flex; gap: 22px; }
-.footer__links a { font-size: 0.8rem; color: var(--text-muted); transition: color 0.2s; }
-.footer__links a:hover { color: var(--text); }
-.footer__bottom { font-size: 0.75rem; color: var(--text-muted); line-height: 1.8; border-top: 1px solid var(--border); padding-top: 20px; }
-
-/* Responsive */
-@media (max-width: 768px) {
-  .header__nav { display: none; }
-  .hero { padding: 70px 20px 50px; }
-  .section { padding: 50px 20px; }
-  .philosophy { padding: 50px 20px; }
-  .philosophy__inner { grid-template-columns: 1fr; gap: 32px; }
-  .download { padding: 50px 20px; }
-  .download__box { padding: 36px 24px; }
-  .license { padding: 50px 20px; }
-  .license__list { grid-template-columns: 1fr; }
-  .note { padding: 50px 20px 60px; }
-  .hero__actions { flex-direction: column; align-items: stretch; }
-  .btn { text-align: center; justify-content: center; }
+.footer {
+  border-top: 1px solid var(--hairline);
+  padding: 46px 28px 54px;
 }
 
-a:focus-visible, .btn:focus-visible, .lang-toggle button:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.footer__inner {
+  max-width: var(--container);
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+}
+
+.footer__top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 18px;
+}
+
+.footer__brand {
+  font-size: 0.96rem;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.footer__brand-icon {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+}
+
+.footer__links {
+  display: flex;
+  gap: 24px;
+  flex-wrap: wrap;
+}
+
+.footer__links a {
+  font-size: 0.82rem;
+  color: var(--text-muted);
+  transition: color 0.2s var(--ease);
+}
+
+.footer__links a:hover {
+  color: var(--text);
+}
+
+.footer__bottom {
+  border-top: 1px solid var(--hairline);
+  padding-top: 22px;
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 16px 32px;
+  font-size: 0.78rem;
+  color: var(--text-dim);
+  line-height: 1.8;
+}
+
+.footer__bottom-col {
+  max-width: 620px;
+}
+
+.footer__bottom-lic {
+  color: var(--text-muted);
+}
+
+/* Preview Lightbox Modal */
+.lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 250;
+  background: rgba(6, 6, 6, 0.92);
+  backdrop-filter: blur(16px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 28px;
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 0.25s var(--ease), visibility 0.25s var(--ease);
+}
+
+.lightbox.is-open {
+  opacity: 1;
+  visibility: visible;
+}
+
+.lightbox__content {
+  position: relative;
+  max-width: 94vw;
+  max-height: 90vh;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.lightbox__img {
+  max-width: 94vw;
+  max-height: 82vh;
+  width: auto;
+  height: auto;
+  border-radius: 10px;
+  border: 1px solid var(--hairline-strong);
+  box-shadow: 0 36px 96px rgba(0, 0, 0, 0.85);
+}
+
+.lightbox__close {
+  align-self: flex-end;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: var(--surface);
+  border: 1px solid var(--hairline-strong);
+  border-radius: 8px;
+  padding: 7px 14px;
+  font-size: 0.78rem;
+  color: var(--text);
+  cursor: pointer;
+  transition: background 0.2s var(--ease), border-color 0.2s var(--ease);
+}
+
+.lightbox__close:hover {
+  background: var(--surface-raised);
+  border-color: var(--hairline-bright);
+}
+
+/* Focus visibility */
+a:focus-visible,
+button:focus-visible,
+.hero__preview-wrap:focus-visible,
+.scrubber__stage:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+
+/* Subtle orchestrated hero settle (always crisp & opaque on first paint) */
+@keyframes heroEnter {
+  from {
+    transform: translateY(8px);
+  }
+  to {
+    transform: none;
+  }
+}
+
+.hero .reveal {
+  animation: heroEnter 0.45s var(--ease) both;
+  animation-delay: var(--delay, 0s);
+}
+
+.hero__top > *,
+.philosophy__inner > *,
+.download__grid > *,
+.closing__grid > * {
+  min-width: 0;
+}
+
+.d-1 { --delay: 0.04s; }
+.d-2 { --delay: 0.08s; }
+.d-3 { --delay: 0.12s; }
+.d-4 { --delay: 0.16s; }
+
+/* Responsive Breakpoints */
+@media (max-width: 1024px) {
+  .hero__top {
+    grid-template-columns: 1fr;
+    gap: 32px;
+  }
+  .hero__specs {
+    border-left: none;
+    border-top: 1px solid var(--hairline);
+    padding-left: 0;
+    padding-top: 22px;
+    flex-direction: row;
+    flex-wrap: wrap;
+    gap: 18px 36px;
+  }
+  .section__head {
+    grid-template-columns: 1fr;
+    gap: 14px;
+  }
+  .section__subtitle {
+    justify-self: start;
+  }
+  .feature-card,
+  .feature-card--wide {
+    grid-column: span 6;
+  }
+  .philosophy__inner {
+    grid-template-columns: 1fr;
+    gap: 44px;
+  }
+  .download__grid {
+    grid-template-columns: 1fr;
+    gap: 32px;
+  }
+  .closing__grid {
+    grid-template-columns: 1fr;
+    gap: 44px;
+  }
+}
+
+@media (max-width: 768px) {
+  .header__inner {
+    padding: 0 16px;
+    gap: 10px;
+  }
+  .header__logo {
+    font-size: 0.94rem;
+    letter-spacing: 0.13em;
+    gap: 8px;
+  }
+  .header__logo-frame {
+    width: 26px;
+    height: 26px;
+  }
+  .header__right {
+    gap: 8px;
+  }
+  .header__nav {
+    display: none;
+  }
+  .lang-toggle button {
+    padding: 4px 8px;
+    font-size: 0.7rem;
+  }
+  .menu-toggle {
+    display: inline-flex;
+    width: 34px;
+    height: 34px;
+  }
+  .hero {
+    padding: 44px 18px 54px;
+  }
+  .hero__title {
+    font-size: clamp(1.85rem, 7.6vw, 2.5rem);
+    line-height: 1.14;
+  }
+  .hero__actions {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .hero__stage {
+    margin-top: 42px;
+    border-radius: var(--radius);
+  }
+  .hero__stage-bar {
+    padding: 10px 14px;
+  }
+  .hero__stage-readout {
+    display: none;
+  }
+  .hero__stage-frame {
+    padding: 12px;
+  }
+  .hero__stage-footer {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+    padding: 10px 14px;
+  }
+  .section {
+    padding: 68px 20px;
+  }
+  .bento-grid {
+    grid-template-columns: 1fr;
+  }
+  .feature-card,
+  .feature-card--wide {
+    grid-column: span 1;
+    padding: 24px 22px;
+  }
+  .philosophy__inner {
+    padding: 68px 20px;
+  }
+  .download {
+    padding: 68px 20px;
+  }
+  .download__box {
+    padding: 30px 22px;
+    border-radius: var(--radius);
+  }
+  .download__actions {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .download__row {
+    flex-direction: column;
+    gap: 4px;
+  }
+  .download__meta-value {
+    text-align: left;
+  }
+  .closing {
+    padding: 68px 20px;
+  }
+  .license__list {
+    grid-template-columns: 1fr;
+  }
+  .note-card {
+    padding: 26px 22px;
+  }
+  .footer {
+    padding: 38px 20px 44px;
+  }
+}
 
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { transition-duration: 0.01ms !important; scroll-behavior: auto !important; }
+  *, *::before, *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+  .reveal {
+    opacity: 1;
+    transform: none;
+  }
+  .hero__preview-wrap {
+    transform: none;
+  }
 }
-
-.reveal { opacity: 0; transform: translateY(28px); transition: opacity 0.6s cubic-bezier(0.16,1,0.3,1), transform 0.6s cubic-bezier(0.16,1,0.3,1); transition-delay: var(--delay, 0s); }
-.reveal.is-visible { opacity: 1; transform: translateY(0); }
-.reveal--scale { transform: scale(0.93); }
-.reveal--scale.is-visible { transform: scale(1); }
-
-.stagger > *:nth-child(1) { --delay: 0.00s; }
-.stagger > *:nth-child(2) { --delay: 0.05s; }
-.stagger > *:nth-child(3) { --delay: 0.10s; }
-.stagger > *:nth-child(4) { --delay: 0.15s; }
-.stagger > *:nth-child(5) { --delay: 0.20s; }
-.stagger > *:nth-child(6) { --delay: 0.25s; }
-.stagger > *:nth-child(7) { --delay: 0.30s; }
-.stagger > *:nth-child(8) { --delay: 0.35s; }
-
-@keyframes heroGlow { 0%,100% { opacity: 0.6; } 50% { opacity: 0.95; } }
-@keyframes downloadBounce { 0%,100% { transform: translateY(0); } 50% { transform: translateY(-5px); } }
 </style>
 </head>
 <body>
 
-<canvas id="particle-canvas" aria-hidden="true"></canvas>
+<a href="#main-content" class="skip-link" data-i18n="skip_main">본문으로 건너뛰기</a>
+<canvas id="ambient-canvas" aria-hidden="true"></canvas>
+<div class="scroll-progress" id="scroll-progress" aria-hidden="true"></div>
 
-<header class="header">
+<aside class="frame-rail" id="frame-rail" aria-hidden="true">
+  <span class="frame-rail__label" id="frame-rail-label">F001</span>
+  <div class="frame-rail__ticks" id="frame-rail-ticks">
+    <i class="frame-rail__tick is-current"></i>
+    <i class="frame-rail__tick"></i>
+    <i class="frame-rail__tick"></i>
+    <i class="frame-rail__tick"></i>
+    <i class="frame-rail__tick"></i>
+    <i class="frame-rail__tick"></i>
+  </div>
+</aside>
+
+<header class="header" id="site-header">
   <div class="header__inner">
     <a href="#" class="header__logo wordmark">
-      <img src="icon.png" alt="" class="header__logo-icon">
+      <span class="header__logo-frame">
+        <img src="icon.png" alt="" class="header__logo-icon">
+      </span>
       CHARONOS
     </a>
+
     <div class="header__right">
-      <nav class="header__nav">
-        <a href="#features" data-i18n="nav_features">기능</a>
-        <a href="#download" data-i18n="nav_download">다운로드</a>
-        <a href="https://github.com/youneo25/CHARONOS" target="_blank" rel="noopener">GitHub</a>
+      <nav class="header__nav" aria-label="Primary navigation">
+        <a href="#features" data-nav="features" data-i18n="nav_features">기능</a>
+        <a href="#philosophy" data-nav="philosophy" data-i18n="nav_philosophy">철학</a>
+        <a href="#download" data-nav="download" data-i18n="nav_download">다운로드</a>
+        <a href="https://github.com/Baek121088/CHARONOS" target="_blank" rel="noopener" class="header__nav-ext">
+          GitHub
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17L17 7"/><path d="M7 7h10v10"/></svg>
+        </a>
       </nav>
-      <div class="lang-toggle">
-        <button data-lang="ko" class="active">KO</button>
-        <button data-lang="en">EN</button>
+
+      <div class="lang-toggle" role="group" aria-label="Language">
+        <button type="button" data-lang="ko" class="active">KO</button>
+        <button type="button" data-lang="en">EN</button>
       </div>
+
+      <button type="button" class="menu-toggle" id="menu-toggle" aria-expanded="false" aria-controls="mobile-nav" aria-label="Menu">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/></svg>
+      </button>
     </div>
   </div>
+
+  <nav class="mobile-nav" id="mobile-nav" aria-label="Mobile navigation">
+    <div class="mobile-nav__links">
+      <a href="#features" data-i18n="nav_features">기능</a>
+      <a href="#philosophy" data-i18n="nav_philosophy">철학</a>
+      <a href="#download" data-i18n="nav_download">다운로드</a>
+      <a href="https://github.com/Baek121088/CHARONOS" target="_blank" rel="noopener">GitHub</a>
+    </div>
+  </nav>
 </header>
 
-<main>
+<main id="main-content">
 
-<section class="hero">
-  <h1 class="hero__title reveal" style="--delay: 0.08s">
-    <span data-i18n="hero_title_1">프레임 단위</span> <span data-i18n="hero_title_2">정밀 검토</span><br>
-    <span data-i18n="hero_title_3">그리고 2D 애니메이션</span>
-  </h1>
-  <p class="hero__tagline reveal" style="--delay: 0.16s" data-i18n="hero_tagline">
-    CHARONOS는 애니메이터를 위한 프레임 정확도 영상 리뷰 및 2D 애니메이션 도구입니다.
-    영상을 프레임 단위로 넘겨보고, 그 위에 그림을 그리고, 두 소스를 나란히 놓고 비교하세요.
-  </p>
-  <div class="hero__actions reveal" style="--delay: 0.24s">
-    <a href="#download" class="btn btn--primary">
-      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-      <span data-i18n="hero_download">다운로드</span>
-    </a>
-    <a href="#features" class="btn btn--ghost" data-i18n="hero_features">기능 살펴보기</a>
-  </div>
-  <div class="hero__visual reveal reveal--scale" style="--delay: 0.32s">
-    <img src="Imgs/Preview.png" alt="CHARONOS 화면 미리보기" class="hero__preview">
-  </div>
-</section>
+  <section class="hero" data-section="INTRO">
+    <div class="hero__top">
+      <div>
+        <h1 class="hero__title reveal">
+          <span data-i18n="hero_title_1">프레임 단위 정밀 검토,</span><br>
+          <span data-i18n="hero_title_2">그리고 2D 애니메이션</span>
+        </h1>
+        <p class="hero__tagline reveal d-1" data-i18n="hero_tagline">
+          CHARONOS는 애니메이터를 위한 프레임 정확도 영상 리뷰 및 2D 애니메이션 도구입니다.
+          영상을 프레임 단위로 넘겨보고, 그 위에 그림을 그리고, 두 소스를 나란히 놓고 비교하세요.
+        </p>
+        <div class="hero__actions reveal d-2">
+          <a href="#download" class="btn btn--primary">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            <span data-i18n="hero_download">Windows용 다운로드</span>
+          </a>
+          <a href="#features" class="btn btn--ghost" data-i18n="hero_features">기능 살펴보기</a>
+        </div>
+      </div>
 
-<section class="section" id="features">
-  <h2 class="section__title reveal" data-i18n="features_title">CHARONOS가 할 수 있는 것</h2>
-  <p class="section__subtitle reveal" style="--delay: 0.08s" data-i18n="features_subtitle">
-    프레임 정확도 재생부터 드로잉, 비교, 트래킹, 내보내기까지.
-    애니메이션 리뷰에 필요한 걸 한 앱에 담았습니다.
-  </p>
-  <div class="feature-grid stagger">
+      <dl class="hero__specs reveal d-2">
+        <div class="hero__spec-item">
+          <dt class="hero__spec-key" data-i18n="spec_runtime_k">네이티브 아키텍처</dt>
+          <dd class="hero__spec-val">C++20 / Qt 6 / FFmpeg</dd>
+        </div>
+        <div class="hero__spec-item">
+          <dt class="hero__spec-key" data-i18n="spec_platform_k">지원 환경</dt>
+          <dd class="hero__spec-val">Windows 10 / 11 (x64)</dd>
+        </div>
+        <div class="hero__spec-item">
+          <dt class="hero__spec-key" data-i18n="spec_privacy_k">실행 방식</dt>
+          <dd class="hero__spec-val" data-i18n="spec_privacy_v">완전 오프라인 · 텔레메트리 없음</dd>
+        </div>
+      </dl>
+    </div>
 
-    <div class="feature-card reveal">
-      <span class="feature-card__icon">🎞️</span>
-      <h3 class="feature-card__title" data-i18n="feat_1_title">Frame-Accurate Navigation</h3>
-      <p class="feature-card__desc" data-i18n="feat_1_desc">
-        영상과 이미지 시퀀스를 프레임 단위로 재생, 탐색하세요.
-        개별 프레임을 정밀하게 넘겨보고 타이밍, 모션, 디테일을 확인할 수 있습니다.
+    <div class="hero__stage reveal d-3">
+      <div class="hero__stage-bar">
+        <div class="hero__stage-meta">
+          <span class="hero__stage-dots" aria-hidden="true"><span></span><span></span><span></span></span>
+          <span class="hero__stage-title">Session 1 — Frame Review Workspace</span>
+        </div>
+        <div class="hero__stage-meta">
+          <span class="hero__stage-readout">
+            <span>00:00:00:06</span>
+            <span>24.000 FPS</span>
+          </span>
+          <button type="button" class="hero__stage-zoom" id="open-lightbox" data-i18n="preview_zoom">크게 보기</button>
+        </div>
+      </div>
+
+      <div class="hero__stage-frame">
+        <div class="hero__preview-wrap" id="hero-preview-wrap" role="button" tabindex="0" aria-label="CHARONOS 화면 미리보기 확대">
+          <img src="Imgs/Preview.png" alt="CHARONOS 화면 미리보기: 프레임 단위 타임라인, 뷰포트 어노테이션, 프레임 노트 및 레이어 패널" class="hero__preview">
+        </div>
+      </div>
+
+      <div class="hero__stage-footer">
+        <span class="hero__stage-caption" data-i18n="preview_caption">실제 뷰포트 어노테이션, 프레임 노트, 레이어 및 24fps 타임라인 화면</span>
+        <span class="mono-num">100% NATIVE · ZERO ELECTRON</span>
+      </div>
+    </div>
+  </section>
+
+  <section class="section section--bordered section-anchor" id="features" data-section="FEATURES">
+    <div class="section__head">
+      <h2 class="section__title reveal" data-i18n="features_title">CHARONOS가 할 수 있는 것</h2>
+      <p class="section__subtitle reveal d-1" data-i18n="features_subtitle">
+        프레임 정확도 재생부터 드로잉, 비교, 트래킹, 내보내기까지.
+        애니메이션 리뷰에 필요한 도구를 하나의 네이티브 앱에 담았습니다.
       </p>
     </div>
 
-    <div class="feature-card reveal">
-      <span class="feature-card__icon">🔄</span>
-      <h3 class="feature-card__title" data-i18n="feat_2_title">A/B Comparison</h3>
-      <p class="feature-card__desc" data-i18n="feat_2_desc">두 개의 비디오 또는 이미지 소스를 동시에 비교하세요.</p>
-      <ul class="feature-card__list">
-        <li data-i18n="feat_2_li1">Side-by-side</li>
-        <li data-i18n="feat_2_li2">Top-and-bottom split</li>
-        <li data-i18n="feat_2_li3">Wipe</li>
-        <li data-i18n="feat_2_li4">Overlay</li>
-      </ul>
-      <p class="feature-card__desc" style="margin-top:8px" data-i18n="feat_2_desc2">타임코드 또는 프레임 기반으로 소스를 동기화합니다.</p>
-    </div>
+    <div class="bento-grid">
+      <article class="feature-card feature-card--wide reveal">
+        <div class="feature-card__top">
+          <span class="feature-card__icon" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><line x1="7" y1="4" x2="7" y2="20"/><line x1="17" y1="4" x2="17" y2="20"/><line x1="2" y1="9" x2="7" y2="9"/><line x1="2" y1="15" x2="7" y2="15"/><line x1="17" y1="9" x2="22" y2="9"/><line x1="17" y1="15" x2="22" y2="15"/></svg>
+          </span>
+          <h3 class="feature-card__title" data-i18n="feat_1_title">Frame-Accurate Navigation</h3>
+          <p class="feature-card__desc" data-i18n="feat_1_desc">
+            영상과 이미지 시퀀스를 프레임 단위로 재생, 탐색하세요.
+            개별 프레임을 정밀하게 넘겨보고 타이밍, 모션, 디테일을 확인할 수 있습니다.
+          </p>
+        </div>
+        <div class="mini-ruler" aria-hidden="true">
+          <div class="mini-ruler__head">
+            <span>FRAME STEP</span>
+            <strong>00:00:01:09 / 24 FPS</strong>
+          </div>
+          <div class="mini-ruler__track">
+            <span class="mini-ruler__head-pin"></span>
+          </div>
+        </div>
+      </article>
 
-    <div class="feature-card reveal">
-      <span class="feature-card__icon">✏️</span>
-      <h3 class="feature-card__title" data-i18n="feat_3_title">Screen Annotation</h3>
-      <p class="feature-card__desc" data-i18n="feat_3_desc">뷰포트 위에 직접 그리며 아이디어와 피드백을 시각적으로 전달하세요.</p>
-      <ul class="feature-card__list">
-        <li data-i18n="feat_3_li1">Freehand pen</li>
-        <li data-i18n="feat_3_li2">Shapes</li>
-        <li data-i18n="feat_3_li3">Arrows</li>
-        <li data-i18n="feat_3_li4">Text</li>
-      </ul>
-    </div>
+      <article class="feature-card feature-card--wide reveal d-1">
+        <div class="feature-card__top">
+          <span class="feature-card__icon" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="12" y1="4" x2="12" y2="20"/><polyline points="9 10 7 12 9 14"/><polyline points="15 10 17 12 15 14"/></svg>
+          </span>
+          <h3 class="feature-card__title" data-i18n="feat_2_title">A/B Comparison</h3>
+          <p class="feature-card__desc" data-i18n="feat_2_desc">두 개의 비디오 또는 이미지 소스를 동시에 비교하세요.</p>
+          <p class="feature-card__desc feature-card__desc--sub" data-i18n="feat_2_desc2">타임코드 또는 프레임 기반으로 소스를 동기화합니다.</p>
+        </div>
+        <div class="mini-compare">
+          <div class="mini-compare__bar" aria-hidden="true">
+            <span class="mini-compare__a">SRC A</span>
+            <span class="mini-compare__b">SRC B</span>
+            <span class="mini-compare__divider"></span>
+          </div>
+          <ul class="feature-chips">
+            <li data-i18n="feat_2_li1">나란히 (Side-by-side)</li>
+            <li data-i18n="feat_2_li2">상하 분할 (Top-and-bottom)</li>
+            <li data-i18n="feat_2_li3">와이프 (Wipe)</li>
+            <li data-i18n="feat_2_li4">오버레이 (Overlay)</li>
+          </ul>
+        </div>
+      </article>
 
-    <div class="feature-card reveal">
-      <span class="feature-card__icon">🎯</span>
-      <h3 class="feature-card__title" data-i18n="feat_4_title">Motion Tracking</h3>
-      <p class="feature-card__desc" data-i18n="feat_4_desc">
-        뷰포트 안의 오브젝트를 트래킹해 이동 경로를 기록하세요.
-        프레임별 위치 변화와 모션 궤적을 분석할 수 있습니다.
-      </p>
-    </div>
-
-    <div class="feature-card reveal">
-      <span class="feature-card__icon">🔍</span>
-      <h3 class="feature-card__title" data-i18n="feat_5_title">Review &amp; Analysis Tools</h3>
-      <p class="feature-card__desc" data-i18n="feat_5_desc">애니메이션 시퀀스와 비주얼 디테일을 더 깊이 살펴보세요.</p>
-      <ul class="feature-card__list">
-        <li data-i18n="feat_5_li1">Frame-specific notes</li>
-        <li data-i18n="feat_5_li2">Bookmarks</li>
-        <li data-i18n="feat_5_li3">Onion Skin</li>
-        <li data-i18n="feat_5_li4">Grid overlays</li>
-        <li data-i18n="feat_5_li5">Video analysis filters</li>
-      </ul>
-    </div>
-
-    <div class="feature-card reveal">
-      <span class="feature-card__icon">📤</span>
-      <h3 class="feature-card__title" data-i18n="feat_6_title">Export</h3>
-      <p class="feature-card__desc" data-i18n="feat_6_desc">
-        어노테이션이 적용된 스틸 이미지, 리뷰 영상, 이미지 시퀀스를 내보내세요.
-        피드백 공유와 후속 작업에 활용할 수 있습니다.
-      </p>
-    </div>
-
-    <div class="feature-card reveal">
-      <span class="feature-card__icon">📁</span>
-      <h3 class="feature-card__title" data-i18n="feat_7_title">Project Management</h3>
-      <p class="feature-card__desc" data-i18n="feat_7_desc">
-        비디오/이미지 소스, 타임라인, 어노테이션, 리뷰 정보를 하나의 프로젝트로 관리하세요.
-        저장하고 다시 열어서 작업을 이어갈 수 있습니다.
-      </p>
-    </div>
-
-    <div class="feature-card reveal">
-      <span class="feature-card__icon">🌐</span>
-      <h3 class="feature-card__title" data-i18n="feat_8_title">Video Downloader</h3>
-      <p class="feature-card__desc" data-i18n="feat_8_desc">
-        yt-dlp 연동으로 YouTube 등 다양한 플랫폼의 영상을 바로 가져오세요.
-        URL만 붙여넣으면 소스를 프로젝트로 불러옵니다.
-      </p>
-    </div>
-
-  </div>
-</section>
-
-<section class="philosophy">
-  <div class="philosophy__inner">
-    <div>
-      <div class="philosophy__label reveal" data-i18n="phil_label">Development Philosophy</div>
-      <h2 class="philosophy__heading reveal" style="--delay: 0.08s" data-i18n="phil_heading">단순한 영상 플레이어가 아닙니다.</h2>
-      <p class="philosophy__text reveal" style="--delay: 0.12s" data-i18n="phil_text1">
-        CHARONOS는 애니메이터, 아티스트, 영상 전문가를 위한 리뷰 및 분석 환경을 만드는 것이 목표입니다.
-        실제 애니메이션 제작과 리뷰 과정에서 마주치는 실질적인 필요에서 출발합니다.
-      </p>
-      <p class="philosophy__text reveal" style="--delay: 0.16s" data-i18n="phil_text2">
-        커뮤니티 피드백은 프로젝트의 방향을 shaping하는 데 중요한 역할을 합니다.
-      </p>
-      <div class="philosophy__future reveal" style="--delay: 0.20s">
-        <div class="philosophy__future-label" data-i18n="phil_future_label">향후 계획</div>
-        <ul>
-          <li data-i18n="phil_future_1">기능 확장</li>
-          <li data-i18n="phil_future_2">사용성과 성능 개선</li>
-          <li data-i18n="phil_future_3">다른 크리에이티브 앱과의 상호운용성 강화</li>
-          <li data-i18n="phil_future_4">더 많은 애니메이션/영상 제작 워크플로우 지원</li>
-          <li data-i18n="phil_future_5">커뮤니티 피드백 반영</li>
+      <article class="feature-card reveal">
+        <div class="feature-card__top">
+          <span class="feature-card__icon" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19l7-7 3 3-7 7-3-3z"/><path d="M18 13l-1.5-7.5L2 2l3.5 14.5L13 18l5-5z"/><path d="M2 2l7.586 7.586"/><circle cx="11" cy="11" r="2"/></svg>
+          </span>
+          <h3 class="feature-card__title" data-i18n="feat_3_title">Screen Annotation</h3>
+          <p class="feature-card__desc" data-i18n="feat_3_desc">뷰포트 위에 직접 그리며 아이디어와 피드백을 시각적으로 전달하세요.</p>
+        </div>
+        <ul class="feature-chips">
+          <li data-i18n="feat_3_li1">자유 곡선 펜</li>
+          <li data-i18n="feat_3_li2">도형</li>
+          <li data-i18n="feat_3_li3">화살표</li>
+          <li data-i18n="feat_3_li4">텍스트</li>
         </ul>
+      </article>
+
+      <article class="feature-card reveal d-1">
+        <div class="feature-card__top">
+          <span class="feature-card__icon" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="2.5"/><line x1="12" y1="2" x2="12" y2="6"/><line x1="12" y1="18" x2="12" y2="22"/><line x1="2" y1="12" x2="6" y2="12"/><line x1="18" y1="12" x2="22" y2="12"/></svg>
+          </span>
+          <h3 class="feature-card__title" data-i18n="feat_4_title">Motion Tracking</h3>
+          <p class="feature-card__desc" data-i18n="feat_4_desc">
+            뷰포트 안의 오브젝트를 트래킹해 이동 경로를 기록하세요.
+            프레임별 위치 변화와 모션 궤적을 분석할 수 있습니다.
+          </p>
+        </div>
+      </article>
+
+      <article class="feature-card reveal d-2">
+        <div class="feature-card__top">
+          <span class="feature-card__icon" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 12 12 17 22 12"/><polyline points="2 17 12 22 22 17"/></svg>
+          </span>
+          <h3 class="feature-card__title" data-i18n="feat_5_title">Review &amp; Analysis Tools</h3>
+          <p class="feature-card__desc" data-i18n="feat_5_desc">애니메이션 시퀀스와 비주얼 디테일을 더 깊이 살펴보세요.</p>
+        </div>
+        <ul class="feature-chips">
+          <li data-i18n="feat_5_li1">프레임별 노트</li>
+          <li data-i18n="feat_5_li2">북마크</li>
+          <li data-i18n="feat_5_li3">어니언 스킨 (Onion Skin)</li>
+          <li data-i18n="feat_5_li4">그리드 오버레이</li>
+          <li data-i18n="feat_5_li5">영상 분석 필터</li>
+        </ul>
+      </article>
+
+      <article class="feature-card reveal">
+        <div class="feature-card__top">
+          <span class="feature-card__icon" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+          </span>
+          <h3 class="feature-card__title" data-i18n="feat_6_title">Export</h3>
+          <p class="feature-card__desc" data-i18n="feat_6_desc">
+            어노테이션이 적용된 스틸 이미지, 리뷰 영상, 이미지 시퀀스를 내보내세요.
+            피드백 공유와 후속 작업에 활용할 수 있습니다.
+          </p>
+        </div>
+      </article>
+
+      <article class="feature-card reveal d-1">
+        <div class="feature-card__top">
+          <span class="feature-card__icon" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+          </span>
+          <h3 class="feature-card__title" data-i18n="feat_7_title">Project Management</h3>
+          <p class="feature-card__desc" data-i18n="feat_7_desc">
+            비디오/이미지 소스, 타임라인, 어노테이션, 리뷰 정보를 하나의 프로젝트로 관리하세요.
+            저장하고 다시 열어서 작업을 이어갈 수 있습니다.
+          </p>
+        </div>
+      </article>
+
+      <article class="feature-card reveal d-2">
+        <div class="feature-card__top">
+          <span class="feature-card__icon" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+          </span>
+          <h3 class="feature-card__title" data-i18n="feat_8_title">Video Downloader</h3>
+          <p class="feature-card__desc" data-i18n="feat_8_desc">
+            yt-dlp 연동으로 YouTube 등 다양한 플랫폼의 영상을 바로 가져오세요.
+            URL만 붙여넣으면 소스를 프로젝트로 불러옵니다.
+          </p>
+        </div>
+      </article>
+    </div>
+  </section>
+
+  <section class="philosophy section-anchor" id="philosophy" data-section="PHILOSOPHY">
+    <div class="philosophy__inner">
+      <div>
+        <h2 class="philosophy__heading reveal" data-i18n="phil_heading">단순한 영상 플레이어가 아닙니다.</h2>
+        <p class="philosophy__text reveal d-1" data-i18n="phil_text1">
+          CHARONOS는 애니메이터, 아티스트, 영상 전문가를 위한 리뷰 및 분석 환경을 만드는 것이 목표입니다.
+          실제 애니메이션 제작과 리뷰 과정에서 마주치는 실질적인 필요에서 출발합니다.
+        </p>
+        <p class="philosophy__text reveal d-2" data-i18n="phil_text2">
+          커뮤니티 피드백은 프로젝트의 방향을 형성하는 데 중요한 역할을 합니다.
+        </p>
+        <div class="philosophy__future reveal d-3">
+          <div class="philosophy__future-label" data-i18n="phil_future_label">향후 계획</div>
+          <ul>
+            <li data-i18n="phil_future_1">기능 확장</li>
+            <li data-i18n="phil_future_2">사용성과 성능 개선</li>
+            <li data-i18n="phil_future_3">다른 크리에이티브 앱과의 상호운용성 강화</li>
+            <li data-i18n="phil_future_4">더 많은 애니메이션/영상 제작 워크플로우 지원</li>
+            <li data-i18n="phil_future_5">커뮤니티 피드백 반영</li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="scrubber reveal d-1" id="timeline-scrubber">
+        <div class="scrubber__top">
+          <span>ONION SKIN / ARC STUDY</span>
+          <span class="scrubber__tc" id="scrubber-tc">F 10 / 24 · 00:00:00:10</span>
+        </div>
+
+        <div class="scrubber__stage" id="scrubber-stage" tabindex="0" role="slider" aria-label="Interactive frame timeline scrubber" aria-valuemin="1" aria-valuemax="24" aria-valuenow="10">
+          <svg class="scrubber__svg" viewBox="0 0 480 300" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+            <!-- Motion arc guide -->
+            <path d="M 48 228 Q 240 44 432 214" stroke="rgba(255,255,255,0.16)" stroke-width="1.2" stroke-dasharray="4 5"/>
+            <!-- Ghost onion-skin frames -->
+            <g id="scrubber-ghosts"></g>
+            <!-- Active frame key -->
+            <g id="scrubber-active">
+              <circle cx="204" cy="146" r="24" stroke="rgba(255,255,255,0.22)" stroke-width="1"/>
+              <circle cx="204" cy="146" r="14" fill="rgba(245,245,245,0.12)" stroke="#f5f5f5" stroke-width="1.6"/>
+              <circle cx="204" cy="146" r="2.5" fill="#f5f5f5"/>
+            </g>
+          </svg>
+          <div class="scrubber__playhead" id="scrubber-playhead"></div>
+        </div>
+
+        <div class="scrubber__bottom">
+          <div class="scrubber__ticks">
+            <span>01</span>
+            <span>06</span>
+            <span>12</span>
+            <span>18</span>
+            <span>24</span>
+          </div>
+          <div class="scrubber__track">
+            <div class="scrubber__fill" id="scrubber-fill"></div>
+          </div>
+          <div class="scrubber__hint">
+            <span data-i18n="scrubber_hint">커서를 움직여 프레임을 스크럽해 보세요</span>
+            <span class="mono-num">24.000 FPS</span>
+          </div>
+        </div>
       </div>
     </div>
-    <div></div>
-  </div>
-</section>
+  </section>
 
-<section class="download" id="download">
-  <div class="download__box">
-    <div class="download__icon reveal reveal--scale">
-      <img src="icon.png" alt="">
-    </div>
-    <h2 class="download__title reveal" style="--delay: 0.06s" data-i18n="download_title">CHARONOS 다운로드</h2>
-    <p class="download__desc reveal" style="--delay: 0.10s" data-i18n="download_desc">
-      Windows 10/11 x64 · 네이티브 C++20 / Qt 6 · FFmpeg 디코딩
-    </p>
-    <a href="https://github.com/youneo25/CHARONOS/releases" target="_blank" rel="noopener" class="btn btn--primary reveal" style="--delay: 0.14s">
-      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-      <span data-i18n="download_btn">GitHub Releases에서 다운로드</span>
-    </a>
-    <div class="download__meta reveal" style="--delay: 0.18s">
-      <div class="download__meta-item">
-        <span class="download__meta-label" data-i18n="dl_platform">플랫폼</span>
-        <span class="download__meta-value">Windows 10/11 x64</span>
+  <section class="download section-anchor" id="download" data-section="DOWNLOAD">
+    <div class="download__box reveal">
+      <div class="download__grid">
+        <div>
+          <div class="download__brand">
+            <div class="download__icon">
+              <img src="icon.png" alt="">
+            </div>
+            <h2 class="download__title" data-i18n="download_title">CHARONOS 다운로드</h2>
+          </div>
+
+          <p class="download__desc" data-i18n="download_desc">
+            Windows 10/11 x64용 네이티브 C++20 / Qt 6 빌드와 FFmpeg 디코딩 엔진을 단일 설치 파일로 제공합니다.
+          </p>
+
+          <div class="download__actions">
+            <a href="https://github.com/Baek121088/CHARONOS/releases" target="_blank" rel="noopener" class="btn btn--primary">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+              <span data-i18n="download_btn">GitHub Releases에서 다운로드</span>
+            </a>
+            <a href="https://github.com/Baek121088/CHARONOS" target="_blank" rel="noopener" class="btn btn--ghost" data-i18n="download_source">소스 코드 보기</a>
+          </div>
+        </div>
+
+        <div class="download__ledger">
+          <div class="download__row">
+            <span class="download__meta-label" data-i18n="dl_platform">플랫폼</span>
+            <span class="download__meta-value">Windows 10 / 11 x64</span>
+          </div>
+          <div class="download__row">
+            <span class="download__meta-label" data-i18n="dl_file">설치 파일</span>
+            <span class="download__meta-value download__meta-value--mono">CHARONOS-Setup-x64.exe</span>
+          </div>
+          <div class="download__row">
+            <span class="download__meta-label" data-i18n="dl_stack">런타임</span>
+            <span class="download__meta-value">C++20 · Qt 6 · FFmpeg</span>
+          </div>
+          <div class="download__row">
+            <span class="download__meta-label" data-i18n="dl_telemetry">네트워크 / 추적</span>
+            <span class="download__meta-value" data-i18n="dl_telemetry_v">없음 (완전 로컬 실행)</span>
+          </div>
+        </div>
       </div>
-      <div class="download__meta-item">
-        <span class="download__meta-label" data-i18n="dl_file">설치 파일</span>
-        <span class="download__meta-value">CHARONOS-Setup-x64.exe</span>
+
+      <div class="download__warning">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+        <div>
+          <strong data-i18n="dl_note_label">참고:</strong>
+          <span data-i18n="dl_note">CHARONOS는 코드 서명되지 않은 unsigned 배포판입니다. Windows SmartScreen에서 "알 수 없는 게시자" 경고가 표시될 수 있습니다. 자세히 보기 → 실행을 클릭하거나 SHA256 해시를 직접 검증하세요.</span>
+        </div>
       </div>
     </div>
-    <div class="download__warning reveal" style="--delay: 0.22s">
-      <strong data-i18n="dl_note_label">참고:</strong>
-      <span data-i18n="dl_note">CHARONOS는 코드 서명되지 않은 unsigned 배포판입니다.
-      Windows SmartScreen에서 "알 수 없는 게시자" 경고가 표시될 수 있습니다.
-      자세히 보기 → 실행을 클릭하거나 SHA256 해시를 직접 검증하세요.</span>
-    </div>
-  </div>
-</section>
+  </section>
 
-<section class="license">
-  <div class="license__inner">
-    <h2 class="license__title reveal" data-i18n="license_title">License</h2>
-    <p class="license__desc reveal" style="--delay: 0.06s" data-i18n="license_desc">
-      CHARONOS는 MIT License로 배포됩니다. 다음을 자유롭게 할 수 있습니다.
-    </p>
-    <ul class="license__list reveal" style="--delay: 0.10s">
-      <li data-i18n="license_li1">개인 또는 상업적 목적으로 사용</li>
-      <li data-i18n="license_li2">소스 코드 수정</li>
-      <li data-i18n="license_li3">원본 또는 수정 버전 배포</li>
-      <li data-i18n="license_li4">다른 프로젝트에 포함</li>
-    </ul>
-    <div class="license__third-party reveal" style="--delay: 0.14s" data-i18n="license_third">
-      재배포 시 저작권 표시와 MIT 라이선스 조건을 유지해야 합니다.
-      전체 라이선스 텍스트는 LICENSE 파일을 참고하세요.
-      yt-dlp 등 서드파티 구성요소는 각자의 라이선스, 저작권 표시, 배포 요건을 따릅니다.
-    </div>
-  </div>
-</section>
+  <section class="closing" data-section="LICENSE">
+    <div class="closing__grid">
+      <div class="reveal">
+        <h2 class="license__title" data-i18n="license_title">License</h2>
+        <p class="license__desc" data-i18n="license_desc">
+          CHARONOS는 MIT License로 배포됩니다. 다음을 자유롭게 할 수 있습니다.
+        </p>
+        <ul class="license__list">
+          <li>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
+            <span data-i18n="license_li1">개인 또는 상업적 목적으로 사용</span>
+          </li>
+          <li>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
+            <span data-i18n="license_li2">소스 코드 수정</span>
+          </li>
+          <li>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
+            <span data-i18n="license_li3">원본 또는 수정 버전 배포</span>
+          </li>
+          <li>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
+            <span data-i18n="license_li4">다른 프로젝트에 포함</span>
+          </li>
+        </ul>
+        <div class="license__third-party" data-i18n="license_third">
+          재배포 시 저작권 표시와 MIT 라이선스 조건을 유지해야 합니다.
+          전체 라이선스 텍스트는 LICENSE 파일을 참고하세요.
+          yt-dlp 등 서드파티 구성요소는 각자의 라이선스, 저작권 표시, 배포 요건을 따릅니다.
+        </div>
+      </div>
 
-<section class="note">
-  <div class="note__inner">
-    <div class="note__label reveal" data-i18n="note_label">A Note from the Developer</div>
-    <p class="note__text reveal" style="--delay: 0.06s" data-i18n="note_text1">
-      CHARONOS는 제가 애니메이션을 만들면서 <em>항상 쓰고 싶었던 도구</em>를 만드는 데서 시작했습니다.
-      이 프로젝트가 저뿐만 아니라 다른 아티스트, 애니메이터, 크리에이터에게도
-      쓸모 있는 것이 되었으면 합니다.
-    </p>
-    <p class="note__signoff reveal" style="--delay: 0.10s" data-i18n="note_signoff">
-      CHARONOS를 봐주셔서 감사합니다. 더 나은 크리에이티브 워크플로우를 함께 만들어갑시다.
-    </p>
-  </div>
-</section>
+      <article class="note-card reveal d-1">
+        <h2 class="note__title" data-i18n="note_label">개발자의 메모</h2>
+        <p class="note__text" data-i18n="note_text1">
+          CHARONOS는 제가 애니메이션을 만들면서 <em>항상 쓰고 싶었던 도구</em>를 만드는 데서 시작했습니다.
+          이 프로젝트가 저뿐만 아니라 다른 아티스트, 애니메이터, 크리에이터에게도
+          쓸모 있는 것이 되었으면 합니다.
+        </p>
+        <p class="note__signoff" data-i18n="note_signoff">
+          CHARONOS를 봐주셔서 감사합니다. 더 나은 크리에이티브 워크플로우를 함께 만들어갑시다.
+        </p>
+      </article>
+    </div>
+  </section>
 
 </main>
 
-<footer class="footer">
+<footer class="footer" data-section="END">
   <div class="footer__inner">
-    <div class="footer__top reveal">
+    <div class="footer__top">
       <span class="footer__brand wordmark">
         <img src="icon.png" alt="" class="footer__brand-icon">
         CHARONOS
       </span>
-      <nav class="footer__links">
-        <a href="https://github.com/youneo25/CHARONOS" target="_blank" rel="noopener">GitHub</a>
-        <a href="https://github.com/youneo25/CHARONOS/releases" target="_blank" rel="noopener">Releases</a>
-        <a href="https://github.com/youneo25/CHARONOS/blob/main/LICENSE" target="_blank" rel="noopener" data-i18n="footer_license">라이선스</a>
+      <nav class="footer__links" aria-label="Footer navigation">
+        <a href="https://github.com/Baek121088/CHARONOS" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://github.com/Baek121088/CHARONOS/releases" target="_blank" rel="noopener">Releases</a>
+        <a href="https://github.com/Baek121088/CHARONOS/blob/main/LICENSE" target="_blank" rel="noopener" data-i18n="footer_license">라이선스</a>
       </nav>
     </div>
-    <div class="footer__bottom reveal" style="--delay: 0.06s">
-      <span data-i18n="footer_desc">CHARONOS는 애니메이터를 위한 프레임 정확도 영상 리뷰 및 2D 애니메이션 도구입니다.</span>
-      <span data-i18n="footer_native">모든 처리는 네이티브로 실행되며, 웹뷰, Electron, 서버 프로세스, 텔레메트리가 없습니다.</span>
-      <div style="margin-top:8px" data-i18n="footer_lic">
+
+    <div class="footer__bottom">
+      <div class="footer__bottom-col">
+        <span data-i18n="footer_desc">CHARONOS는 애니메이터를 위한 프레임 정확도 영상 리뷰 및 2D 애니메이션 도구입니다.</span>
+        <span data-i18n="footer_native">모든 처리는 네이티브로 실행되며, 웹뷰, Electron, 서버 프로세스, 텔레메트리가 없습니다.</span>
+      </div>
+      <div class="footer__bottom-lic" data-i18n="footer_lic">
         소스 코드: MIT License · 배포 바이너리: GPL-3.0 (FFmpeg) / LGPL-3.0 (Qt)
       </div>
     </div>
   </div>
 </footer>
 
+<div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-label="CHARONOS 화면 미리보기 확대" aria-hidden="true">
+  <div class="lightbox__content">
+    <button type="button" class="lightbox__close" id="close-lightbox" data-i18n="lightbox_close">닫기 (Esc)</button>
+    <img src="Imgs/Preview.png" alt="CHARONOS 전체 화면 미리보기" class="lightbox__img">
+  </div>
+</div>
+
 <script>
 (() => {
   const I18N = {
     ko: {
+      skip_main: '본문으로 건너뛰기',
       nav_features: '기능',
+      nav_philosophy: '철학',
       nav_download: '다운로드',
-      hero_title_1: '프레임 단위',
-      hero_title_2: '정밀 검토',
-      hero_title_3: '그리고 2D 애니메이션',
+      hero_title_1: '프레임 단위 정밀 검토,',
+      hero_title_2: '그리고 2D 애니메이션',
       hero_tagline: 'CHARONOS는 애니메이터를 위한 프레임 정확도 영상 리뷰 및 2D 애니메이션 도구입니다. 영상을 프레임 단위로 넘겨보고, 그 위에 그림을 그리고, 두 소스를 나란히 놓고 비교하세요.',
-      hero_download: '다운로드',
+      hero_download: 'Windows용 다운로드',
       hero_features: '기능 살펴보기',
+      spec_runtime_k: '네이티브 아키텍처',
+      spec_platform_k: '지원 환경',
+      spec_privacy_k: '실행 방식',
+      spec_privacy_v: '완전 오프라인 · 텔레메트리 없음',
+      preview_zoom: '크게 보기',
+      preview_caption: '실제 뷰포트 어노테이션, 프레임 노트, 레이어 및 24fps 타임라인 화면',
       features_title: 'CHARONOS가 할 수 있는 것',
-      features_subtitle: '프레임 정확도 재생부터 드로잉, 비교, 트래킹, 내보내기까지. 애니메이션 리뷰에 필요한 걸 한 앱에 담았습니다.',
+      features_subtitle: '프레임 정확도 재생부터 드로잉, 비교, 트래킹, 내보내기까지. 애니메이션 리뷰에 필요한 도구를 하나의 네이티브 앱에 담았습니다.',
       feat_1_title: 'Frame-Accurate Navigation',
       feat_1_desc: '영상과 이미지 시퀀스를 프레임 단위로 재생, 탐색하세요. 개별 프레임을 정밀하게 넘겨보고 타이밍, 모션, 디테일을 확인할 수 있습니다.',
       feat_2_title: 'A/B Comparison',
@@ -660,21 +2217,25 @@ a:focus-visible, .btn:focus-visible, .lang-toggle button:focus-visible { outline
       feat_7_desc: '비디오/이미지 소스, 타임라인, 어노테이션, 리뷰 정보를 하나의 프로젝트로 관리하세요. 저장하고 다시 열어서 작업을 이어갈 수 있습니다.',
       feat_8_title: 'Video Downloader',
       feat_8_desc: 'yt-dlp 연동으로 YouTube 등 다양한 플랫폼의 영상을 바로 가져오세요. URL만 붙여넣으면 소스를 프로젝트로 불러옵니다.',
-      phil_label: 'Development Philosophy',
       phil_heading: '단순한 영상 플레이어가 아닙니다.',
       phil_text1: 'CHARONOS는 애니메이터, 아티스트, 영상 전문가를 위한 리뷰 및 분석 환경을 만드는 것이 목표입니다. 실제 애니메이션 제작과 리뷰 과정에서 마주치는 실질적인 필요에서 출발합니다.',
-      phil_text2: '커뮤니티 피드백은 프로젝트의 방향을 shaping하는 데 중요한 역할을 합니다.',
+      phil_text2: '커뮤니티 피드백은 프로젝트의 방향을 형성하는 데 중요한 역할을 합니다.',
       phil_future_label: '향후 계획',
       phil_future_1: '기능 확장',
       phil_future_2: '사용성과 성능 개선',
       phil_future_3: '다른 크리에이티브 앱과의 상호운용성 강화',
       phil_future_4: '더 많은 애니메이션/영상 제작 워크플로우 지원',
       phil_future_5: '커뮤니티 피드백 반영',
+      scrubber_hint: '커서를 움직여 프레임을 스크럽해 보세요',
       download_title: 'CHARONOS 다운로드',
-      download_desc: 'Windows 10/11 x64 · 네이티브 C++20 / Qt 6 · FFmpeg 디코딩',
+      download_desc: 'Windows 10/11 x64용 네이티브 C++20 / Qt 6 빌드와 FFmpeg 디코딩 엔진을 단일 설치 파일로 제공합니다.',
       download_btn: 'GitHub Releases에서 다운로드',
+      download_source: '소스 코드 보기',
       dl_platform: '플랫폼',
       dl_file: '설치 파일',
+      dl_stack: '런타임',
+      dl_telemetry: '네트워크 / 추적',
+      dl_telemetry_v: '없음 (완전 로컬 실행)',
       dl_note_label: '참고:',
       dl_note: 'CHARONOS는 코드 서명되지 않은 unsigned 배포판입니다. Windows SmartScreen에서 "알 수 없는 게시자" 경고가 표시될 수 있습니다. 자세히 보기 → 실행을 클릭하거나 SHA256 해시를 직접 검증하세요.',
       license_title: 'License',
@@ -684,27 +2245,35 @@ a:focus-visible, .btn:focus-visible, .lang-toggle button:focus-visible { outline
       license_li3: '원본 또는 수정 버전 배포',
       license_li4: '다른 프로젝트에 포함',
       license_third: '재배포 시 저작권 표시와 MIT 라이선스 조건을 유지해야 합니다. 전체 라이선스 텍스트는 LICENSE 파일을 참고하세요. yt-dlp 등 서드파티 구성요소는 각자의 라이선스, 저작권 표시, 배포 요건을 따릅니다.',
-      note_label: 'A Note from the Developer',
+      note_label: '개발자의 메모',
       note_text1: 'CHARONOS는 제가 애니메이션을 만들면서 <em>항상 쓰고 싶었던 도구</em>를 만드는 데서 시작했습니다. 이 프로젝트가 저뿐만 아니라 다른 아티스트, 애니메이터, 크리에이터에게도 쓸모 있는 것이 되었으면 합니다.',
       note_signoff: 'CHARONOS를 봐주셔서 감사합니다. 더 나은 크리에이티브 워크플로우를 함께 만들어갑시다.',
       footer_license: '라이선스',
       footer_desc: 'CHARONOS는 애니메이터를 위한 프레임 정확도 영상 리뷰 및 2D 애니메이션 도구입니다.',
       footer_native: '모든 처리는 네이티브로 실행되며, 웹뷰, Electron, 서버 프로세스, 텔레메트리가 없습니다.',
       footer_lic: '소스 코드: MIT License · 배포 바이너리: GPL-3.0 (FFmpeg) / LGPL-3.0 (Qt)',
+      lightbox_close: '닫기 (Esc)',
     },
     en: {
+      skip_main: 'Skip to content',
       nav_features: 'Features',
+      nav_philosophy: 'Philosophy',
       nav_download: 'Download',
-      hero_title_1: 'Frame-Accurate',
-      hero_title_2: 'Review',
-      hero_title_3: 'and 2D Animation',
+      hero_title_1: 'Frame-Accurate Review,',
+      hero_title_2: 'and 2D Animation',
       hero_tagline: 'A frame-accurate video review and 2D animation tool for animators. Scrub through video frame by frame, draw directly on the viewport, and compare two sources side by side.',
-      hero_download: 'Download',
-      hero_features: 'See what it does',
+      hero_download: 'Download for Windows',
+      hero_features: 'Explore features',
+      spec_runtime_k: 'Native architecture',
+      spec_platform_k: 'Platform',
+      spec_privacy_k: 'Execution',
+      spec_privacy_v: 'Fully offline · Zero telemetry',
+      preview_zoom: 'Expand view',
+      preview_caption: 'Live viewport annotations, frame notes, layers, and 24 fps timeline workspace',
       features_title: 'What CHARONOS Does',
-      features_subtitle: 'Frame-accurate playback, drawing, comparison, tracking, and export. Everything you need for animation review in one app.',
+      features_subtitle: 'Frame-accurate playback, drawing, comparison, tracking, and export. Everything you need for animation review in one native application.',
       feat_1_title: 'Frame-Accurate Navigation',
-      feat_1_desc: 'Play and inspect videos and image sequences frame by frame. Navigate precisely through individual frames. Examine animation timing, motion, and visual details.',
+      feat_1_desc: 'Play and inspect videos and image sequences frame by frame. Navigate precisely through individual frames to examine timing, motion, and visual detail.',
       feat_2_title: 'A/B Comparison',
       feat_2_desc: 'Compare two video or image sources simultaneously.',
       feat_2_li1: 'Side-by-side',
@@ -713,13 +2282,13 @@ a:focus-visible, .btn:focus-visible, .lang-toggle button:focus-visible { outline
       feat_2_li4: 'Overlay',
       feat_2_desc2: 'Synchronize sources using timecode or frame-based alignment.',
       feat_3_title: 'Screen Annotation',
-      feat_3_desc: 'Draw directly over the viewport. Communicate ideas, feedback, and revision requests visually.',
+      feat_3_desc: 'Draw directly over the viewport to communicate ideas, feedback, and revision requests visually.',
       feat_3_li1: 'Freehand pen',
       feat_3_li2: 'Shapes',
       feat_3_li3: 'Arrows',
       feat_3_li4: 'Text',
       feat_4_title: 'Motion Tracking',
-      feat_4_desc: 'Record movement paths by tracking objects within the viewport. Inspect positional changes across individual frames. Analyze motion trajectories and movement consistency.',
+      feat_4_desc: 'Record movement paths by tracking objects within the viewport. Inspect positional changes across frames and analyze motion trajectories.',
       feat_5_title: 'Review & Analysis Tools',
       feat_5_desc: 'Examine animation sequences and visual details more thoroughly.',
       feat_5_li1: 'Frame-specific notes',
@@ -728,14 +2297,13 @@ a:focus-visible, .btn:focus-visible, .lang-toggle button:focus-visible { outline
       feat_5_li4: 'Grid overlays',
       feat_5_li5: 'Video analysis filters',
       feat_6_title: 'Export',
-      feat_6_desc: 'Export still images with annotations. Export review videos for feedback and collaboration. Export image sequences for further processing.',
+      feat_6_desc: 'Export still images with annotations, review videos for feedback and collaboration, and image sequences for further processing.',
       feat_7_title: 'Project Management',
-      feat_7_desc: 'Organize video and image sources. Manage timelines. Store annotations and review information. Save and reopen projects. Keep your review materials and workflow organized within a single project.',
+      feat_7_desc: 'Organize video and image sources, timelines, annotations, and review notes inside a single project you can save and reopen anytime.',
       feat_8_title: 'Video Downloader',
-      feat_8_desc: 'Integrated yt-dlp functionality for convenient video importing. Import videos from YouTube and other platforms supported by yt-dlp. Simply provide a video URL to retrieve the source for your project.',
-      phil_label: 'Development Philosophy',
+      feat_8_desc: 'Integrated yt-dlp support lets you pull videos from YouTube and other platforms directly into your project from a URL.',
       phil_heading: 'More than just a video player.',
-      phil_text1: 'The long-term vision is to create a versatile review and analysis environment for animators, artists, and video professionals. Development is driven by practical needs encountered during real animation production and review workflows.',
+      phil_text1: 'The long-term vision is to create a versatile review and analysis environment for animators, artists, and video professionals, driven by practical needs in real production workflows.',
       phil_text2: 'Community feedback plays an important role in shaping the project\'s future.',
       phil_future_label: 'Future Development',
       phil_future_1: 'Expanding functionality',
@@ -743,11 +2311,16 @@ a:focus-visible, .btn:focus-visible, .lang-toggle button:focus-visible { outline
       phil_future_3: 'Enhancing interoperability with other creative applications',
       phil_future_4: 'Supporting more animation and video production workflows',
       phil_future_5: 'Listening to community feedback and suggestions',
+      scrubber_hint: 'Move cursor across the stage to scrub frames',
       download_title: 'Download CHARONOS',
-      download_desc: 'Windows 10/11 x64 · Native C++20 / Qt 6 · FFmpeg decoding',
+      download_desc: 'Native C++20 / Qt 6 build with FFmpeg decoding for Windows 10/11 x64, packaged in a single installer.',
       download_btn: 'Download from GitHub Releases',
+      download_source: 'View source code',
       dl_platform: 'Platform',
       dl_file: 'Installer',
+      dl_stack: 'Runtime',
+      dl_telemetry: 'Network / Telemetry',
+      dl_telemetry_v: 'None (100% local)',
       dl_note_label: 'Note:',
       dl_note: 'CHARONOS is distributed unsigned. Windows SmartScreen may show an "unknown publisher" warning on first run. Click More info → Run anyway, or verify the SHA256 hash yourself.',
       license_title: 'License',
@@ -764,212 +2337,303 @@ a:focus-visible, .btn:focus-visible, .lang-toggle button:focus-visible { outline
       footer_desc: 'CHARONOS is a frame-accurate video review and 2D animation tool for animators.',
       footer_native: 'Everything runs natively. No web view, no Electron, no server process, no telemetry.',
       footer_lic: 'Source: MIT License · Binaries: GPL-3.0 (FFmpeg) / LGPL-3.0 (Qt)',
+      lightbox_close: 'Close (Esc)',
     },
   };
 
-  const saved = localStorage.getItem('charonos-lang') || 'ko';
-  let currentLang = saved;
-
+  /* i18n */
+  const savedLang = localStorage.getItem('charonos-lang') || 'ko';
   function setLang(lang) {
-    currentLang = lang;
+    const dict = I18N[lang] || I18N.ko;
     document.documentElement.lang = lang;
-    document.querySelectorAll('[data-i18n]').forEach(el => {
+    document.querySelectorAll('[data-i18n]').forEach((el) => {
       const key = el.dataset.i18n;
-      if (I18N[lang][key]) el.innerHTML = I18N[lang][key];
+      if (dict[key]) el.innerHTML = dict[key];
     });
-    document.querySelectorAll('.lang-toggle button').forEach(btn => {
-      btn.classList.toggle('active', btn.dataset.lang === lang);
+    document.querySelectorAll('.lang-toggle button').forEach((btn) => {
+      const isActive = btn.dataset.lang === lang;
+      btn.classList.toggle('active', isActive);
+      btn.setAttribute('aria-pressed', String(isActive));
     });
     localStorage.setItem('charonos-lang', lang);
   }
 
-  document.querySelectorAll('.lang-toggle button').forEach(btn => {
+  document.querySelectorAll('.lang-toggle button').forEach((btn) => {
     btn.addEventListener('click', () => setLang(btn.dataset.lang));
   });
+  setLang(savedLang);
 
-  setLang(currentLang);
-
-  const observer = new IntersectionObserver((entries) => {
-    entries.forEach(entry => {
-      if (entry.isIntersecting) {
-        entry.target.classList.add('is-visible');
-        observer.unobserve(entry.target);
-      }
+  /* Mobile menu */
+  const menuToggle = document.getElementById('menu-toggle');
+  const mobileNav = document.getElementById('mobile-nav');
+  if (menuToggle && mobileNav) {
+    menuToggle.addEventListener('click', () => {
+      const isOpen = mobileNav.classList.toggle('is-open');
+      menuToggle.setAttribute('aria-expanded', String(isOpen));
     });
-  }, { threshold: 0.12, rootMargin: '0px 0px -40px 0px' });
+    mobileNav.querySelectorAll('a').forEach((link) => {
+      link.addEventListener('click', () => {
+        mobileNav.classList.remove('is-open');
+        menuToggle.setAttribute('aria-expanded', 'false');
+      });
+    });
+  }
 
-  document.querySelectorAll('.reveal').forEach(el => observer.observe(el));
-
-  const canvas = document.getElementById('particle-canvas');
-  const ctx = canvas.getContext('2d');
   const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-  let W, H, particles, mouse, rafId, shootingStar;
-
-  const PARTICLE_COUNT = 70;
-  const LINK_DIST = 130;
-  const MOUSE_DIST = 160;
-  const MOUSE_RADIUS = 120;
-  const SHOOTING_STAR_INTERVAL = [3000, 8000];
-
-  const COLORS = [
-    [255, 255, 255],
-    [200, 200, 200],
-    [170, 170, 170],
-    [130, 130, 130],
-  ];
-
-  function rand(min, max) { return Math.random() * (max - min) + min; }
-  function dist(x1, y1, x2, y2) { return Math.hypot(x2 - x1, y2 - y1); }
-
-  function resize() {
-    W = canvas.width = window.innerWidth;
-    H = canvas.height = window.innerHeight;
-    initParticles();
+  /* Pointer-tracked subtle card sheen */
+  if (!reduceMotion && window.matchMedia('(pointer: fine)').matches) {
+    document.querySelectorAll('.feature-card').forEach((card) => {
+      card.addEventListener('pointermove', (e) => {
+        const rect = card.getBoundingClientRect();
+        card.style.setProperty('--mx', `${(e.clientX - rect.left).toFixed(1)}px`);
+        card.style.setProperty('--my', `${(e.clientY - rect.top).toFixed(1)}px`);
+      });
+    });
   }
 
-  function initParticles() {
-    const count = Math.min(PARTICLE_COUNT, Math.floor(W * H / 18000));
-    particles = [];
-    for (let i = 0; i < count; i++) {
-      particles.push({
-        x: rand(0, W), y: rand(0, H),
-        vx: rand(-0.4, 0.4), vy: rand(-0.4, 0.4),
-        r: rand(1.2, 3),
-        color: COLORS[Math.floor(Math.random() * COLORS.length)],
-        alpha: rand(0.3, 0.7),
+  /* Interactive Onion-Skin Timeline Scrubber */
+  const scrubber = document.getElementById('timeline-scrubber');
+  const scrubberStage = document.getElementById('scrubber-stage');
+  const scrubberGhosts = document.getElementById('scrubber-ghosts');
+  const scrubberActive = document.getElementById('scrubber-active');
+  const scrubberTc = document.getElementById('scrubber-tc');
+  let scrubberInteracted = false;
+  let currentFrame = 10;
+
+  function arcPoint(t) {
+    const p0 = { x: 48, y: 228 };
+    const p1 = { x: 240, y: 44 };
+    const p2 = { x: 432, y: 214 };
+    const mt = 1 - t;
+    return {
+      x: mt * mt * p0.x + 2 * mt * t * p1.x + t * t * p2.x,
+      y: mt * mt * p0.y + 2 * mt * t * p1.y + t * t * p2.y,
+    };
+  }
+
+  function renderScrubberFrame(frame) {
+    const clamped = Math.max(1, Math.min(24, Math.round(frame)));
+    currentFrame = clamped;
+    const t = (clamped - 1) / 23;
+    const pct = `${(t * 100).toFixed(2)}%`;
+
+    if (scrubber) scrubber.style.setProperty('--playhead', pct);
+    if (scrubberTc) {
+      const fStr = String(clamped).padStart(2, '0');
+      scrubberTc.textContent = `F ${fStr} / 24 · 00:00:00:${fStr}`;
+    }
+    if (scrubberStage) scrubberStage.setAttribute('aria-valuenow', String(clamped));
+
+    const pt = arcPoint(t);
+    if (scrubberActive) {
+      const circles = scrubberActive.querySelectorAll('circle');
+      circles.forEach((c) => {
+        c.setAttribute('cx', pt.x.toFixed(1));
+        c.setAttribute('cy', pt.y.toFixed(1));
       });
     }
+
+    if (scrubberGhosts) {
+      const offsets = [-3, -2, -1, 1, 2];
+      scrubberGhosts.innerHTML = offsets.map((off) => {
+        const gf = clamped + off;
+        if (gf < 1 || gf > 24) return '';
+        const gt = (gf - 1) / 23;
+        const gp = arcPoint(gt);
+        const alpha = Math.max(0.08, 0.34 - Math.abs(off) * 0.085);
+        const dash = off > 0 ? ' stroke-dasharray="3 3"' : '';
+        return `<circle cx="${gp.x.toFixed(1)}" cy="${gp.y.toFixed(1)}" r="13" stroke="rgba(245,245,245,${alpha.toFixed(2)})" stroke-width="1.2"${dash}/>`;
+      }).join('');
+    }
   }
 
-  mouse = { x: W / 2, y: H / 2, active: false };
+  renderScrubberFrame(10);
 
-  window.addEventListener('mousemove', e => { mouse.x = e.clientX; mouse.y = e.clientY; mouse.active = true; });
-  window.addEventListener('mouseleave', () => { mouse.active = false; });
-  window.addEventListener('resize', () => { clearTimeout(resize._t); resize._t = setTimeout(resize, 150); });
+  if (scrubberStage) {
+    const updateFromClientX = (clientX) => {
+      const rect = scrubberStage.getBoundingClientRect();
+      const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+      scrubberInteracted = true;
+      renderScrubberFrame(1 + ratio * 23);
+    };
 
-  let nextShootingStar = performance.now() + rand(...SHOOTING_STAR_INTERVAL);
-
-  function spawnShootingStar() {
-    const startX = rand(W * 0.2, W * 0.8);
-    const startY = rand(-50, H * 0.3);
-    const angle = rand(Math.PI * 0.7, Math.PI * 0.85);
-    const speed = rand(8, 14);
-    shootingStar = { x: startX, y: startY, vx: Math.cos(angle) * speed, vy: Math.sin(angle) * speed, life: 1.0, trail: [], maxTrail: 12 };
+    scrubberStage.addEventListener('pointermove', (e) => updateFromClientX(e.clientX));
+    scrubberStage.addEventListener('pointerdown', (e) => updateFromClientX(e.clientX));
+    scrubberStage.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        scrubberInteracted = true;
+        renderScrubberFrame(currentFrame + 1);
+      } else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
+        e.preventDefault();
+        scrubberInteracted = true;
+        renderScrubberFrame(currentFrame - 1);
+      }
+    });
   }
 
-  function updateShootingStar(dt) {
-    if (!shootingStar) {
-      if (performance.now() > nextShootingStar) { spawnShootingStar(); nextShootingStar = performance.now() + rand(...SHOOTING_STAR_INTERVAL); }
-      return;
-    }
-    const s = shootingStar;
-    s.trail.push({ x: s.x, y: s.y });
-    if (s.trail.length > s.maxTrail) s.trail.shift();
-    s.x += s.vx; s.y += s.vy; s.life -= dt * 0.3;
-    if (s.life <= 0 || s.x < -100 || s.x > W + 100 || s.y > H + 100) shootingStar = null;
+  /* Preview Lightbox */
+  const lightbox = document.getElementById('lightbox');
+  const openBtn = document.getElementById('open-lightbox');
+  const previewWrap = document.getElementById('hero-preview-wrap');
+  const closeBtn = document.getElementById('close-lightbox');
+
+  function openLightbox() {
+    if (!lightbox) return;
+    lightbox.classList.add('is-open');
+    lightbox.setAttribute('aria-hidden', 'false');
+    document.body.style.overflow = 'hidden';
+    if (closeBtn) closeBtn.focus();
   }
 
-  function drawShootingStar() {
-    if (!shootingStar) return;
-    const s = shootingStar;
-    for (let i = 0; i < s.trail.length; i++) {
-      const t = s.trail[i];
-      const alpha = (i / s.trail.length) * s.life * 0.8;
-      const size = (i / s.trail.length) * 3;
-      ctx.beginPath();
-      ctx.arc(t.x, t.y, size, 0, Math.PI * 2);
-      ctx.fillStyle = `rgba(230, 230, 230, ${alpha})`;
-      ctx.fill();
-    }
-    ctx.beginPath(); ctx.arc(s.x, s.y, 3, 0, Math.PI * 2); ctx.fillStyle = `rgba(255,255,255,${s.life})`; ctx.fill();
-    ctx.beginPath(); ctx.arc(s.x, s.y, 8, 0, Math.PI * 2); ctx.fillStyle = `rgba(220,220,220,${s.life * 0.3})`; ctx.fill();
-    ctx.beginPath(); ctx.arc(s.x, s.y, 16, 0, Math.PI * 2); ctx.fillStyle = `rgba(180,180,180,${s.life * 0.1})`; ctx.fill();
+  function closeLightbox() {
+    if (!lightbox) return;
+    lightbox.classList.remove('is-open');
+    lightbox.setAttribute('aria-hidden', 'true');
+    document.body.style.overflow = '';
   }
 
-  function draw() {
-    ctx.clearRect(0, 0, W, H);
-    const dt = 1 / 60;
-
-    if (!reduceMotion) { updateShootingStar(dt); drawShootingStar(); }
-
-    for (let i = 0; i < particles.length; i++) {
-      const p = particles[i];
-      if (!reduceMotion) {
-        p.x += p.vx; p.y += p.vy;
-        if (p.x < -20) p.x = W + 20;
-        if (p.x > W + 20) p.x = -20;
-        if (p.y < -20) p.y = H + 20;
-        if (p.y > H + 20) p.y = -20;
-        if (mouse.active) {
-          const dx = p.x - mouse.x, dy = p.y - mouse.y;
-          const d = Math.hypot(dx, dy);
-          if (d < MOUSE_RADIUS && d > 0) {
-            const force = (MOUSE_RADIUS - d) / MOUSE_RADIUS;
-            const angle = Math.atan2(dy, dx);
-            p.vx += Math.cos(angle) * force * 0.8;
-            p.vy += Math.sin(angle) * force * 0.8;
-          }
-        }
-        p.vx *= 0.97; p.vy *= 0.97;
-        p.vx += rand(-0.01, 0.01); p.vy += rand(-0.01, 0.01);
-        const speed = Math.hypot(p.vx, p.vy);
-        if (speed > 2.5) { p.vx = (p.vx / speed) * 2.5; p.vy = (p.vy / speed) * 2.5; }
+  if (openBtn) openBtn.addEventListener('click', openLightbox);
+  if (previewWrap) {
+    previewWrap.addEventListener('click', openLightbox);
+    previewWrap.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        openLightbox();
       }
-    }
-
-    for (let i = 0; i < particles.length; i++) {
-      for (let j = i + 1; j < particles.length; j++) {
-        const a = particles[i], b = particles[j];
-        const d = dist(a.x, a.y, b.x, b.y);
-        if (d < LINK_DIST) {
-          const alpha = (1 - d / LINK_DIST) * 0.25;
-          ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y);
-          ctx.strokeStyle = `rgba(200, 200, 200, ${alpha})`; ctx.lineWidth = 0.7; ctx.stroke();
-        }
-      }
-    }
-
-    if (mouse.active) {
-      for (let i = 0; i < particles.length; i++) {
-        const p = particles[i];
-        const d = dist(p.x, p.y, mouse.x, mouse.y);
-        if (d < MOUSE_DIST) {
-          const alpha = (1 - d / MOUSE_DIST) * 0.5;
-          ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(mouse.x, mouse.y);
-          ctx.strokeStyle = `rgba(230, 230, 230, ${alpha})`; ctx.lineWidth = 0.8; ctx.stroke();
-        }
-      }
-    }
-
-    for (let i = 0; i < particles.length; i++) {
-      const p = particles[i];
-      const [r, g, b] = p.color;
-      let glow = 0;
-      if (mouse.active) {
-        const d = dist(p.x, p.y, mouse.x, mouse.y);
-        if (d < MOUSE_RADIUS) glow = (1 - d / MOUSE_RADIUS) * 0.5;
-      }
-      ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
-      ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${p.alpha})`; ctx.fill();
-      if (glow > 0.05) {
-        ctx.beginPath(); ctx.arc(p.x, p.y, p.r * 3, 0, Math.PI * 2);
-        ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${glow * 0.15})`; ctx.fill();
-      }
-    }
-
-    rafId = requestAnimationFrame(draw);
+    });
   }
-
-  resize();
-  draw();
-
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden) cancelAnimationFrame(rafId);
-    else draw();
+  if (closeBtn) closeBtn.addEventListener('click', closeLightbox);
+  if (lightbox) {
+    lightbox.addEventListener('click', (e) => {
+      if (e.target === lightbox) closeLightbox();
+    });
+  }
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && lightbox && lightbox.classList.contains('is-open')) {
+      closeLightbox();
+    }
   });
+
+  /* Scroll progress, header state, frame rail, active nav, subtle parallax */
+  const header = document.getElementById('site-header');
+  const progressEl = document.getElementById('scroll-progress');
+  const railEl = document.getElementById('frame-rail');
+  const railLabel = document.getElementById('frame-rail-label');
+  const railTicks = Array.from(document.querySelectorAll('.frame-rail__tick'));
+  const navLinks = Array.from(document.querySelectorAll('.header__nav a[data-nav]'));
+  const trackedSections = Array.from(document.querySelectorAll('[data-section]'));
+
+  function onScroll() {
+    const sy = window.scrollY;
+    const docHeight = document.documentElement.scrollHeight - window.innerHeight;
+    const progress = docHeight > 0 ? Math.min(1, sy / docHeight) : 0;
+
+    if (progressEl) progressEl.style.transform = `scaleX(${progress})`;
+    if (header) header.classList.toggle('is-scrolled', sy > 24);
+    if (railEl) railEl.classList.toggle('is-active', sy > 240);
+
+    let currentIdx = 0;
+    trackedSections.forEach((sec, idx) => {
+      if (sec.getBoundingClientRect().top <= window.innerHeight * 0.42) {
+        currentIdx = idx;
+      }
+    });
+
+    railTicks.forEach((tick, i) => tick.classList.toggle('is-current', i === currentIdx));
+    if (railLabel && trackedSections[currentIdx]) {
+      const name = trackedSections[currentIdx].dataset.section;
+      railLabel.textContent = `F${String(currentIdx + 1).padStart(3, '0')} · ${name}`;
+    }
+
+    const activeId = trackedSections[currentIdx] ? trackedSections[currentIdx].id : '';
+    navLinks.forEach((link) => {
+      link.classList.toggle('is-active', link.dataset.nav === activeId);
+    });
+
+    if (!reduceMotion && previewWrap) {
+      const shift = Math.max(-18, Math.min(18, sy * 0.035));
+      const scale = Math.max(0.988, 1 - sy * 0.00008);
+      previewWrap.style.setProperty('--hero-shift', `${shift.toFixed(1)}px`);
+      previewWrap.style.setProperty('--hero-scale', scale.toFixed(4));
+    }
+
+    if (!scrubberInteracted && scrubberStage) {
+      const rect = scrubberStage.getBoundingClientRect();
+      const ratio = Math.max(0, Math.min(1, (window.innerHeight - rect.top) / (window.innerHeight + rect.height)));
+      renderScrubberFrame(1 + ratio * 23);
+    }
+  }
+
+  window.addEventListener('scroll', onScroll, { passive: true });
+  onScroll();
+
+  /* Restrained monochrome ambient dust motes (studio light-table feel) */
+  const canvas = document.getElementById('ambient-canvas');
+  if (canvas && !reduceMotion) {
+    const ctx = canvas.getContext('2d');
+    let w = 0;
+    let h = 0;
+    let motes = [];
+    let rafId = 0;
+
+    function initCanvas() {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      w = window.innerWidth;
+      h = window.innerHeight;
+      canvas.width = Math.floor(w * dpr);
+      canvas.height = Math.floor(h * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+      const count = Math.min(34, Math.max(14, Math.floor((w * h) / 48000)));
+      motes = Array.from({ length: count }, () => ({
+        x: Math.random() * w,
+        y: Math.random() * h,
+        vx: (Math.random() - 0.5) * 0.16,
+        vy: (Math.random() - 0.5) * 0.14,
+        r: 0.8 + Math.random() * 1.4,
+        a: 0.08 + Math.random() * 0.18,
+      }));
+    }
+
+    function tick() {
+      ctx.clearRect(0, 0, w, h);
+      for (let i = 0; i < motes.length; i++) {
+        const m = motes[i];
+        m.x += m.vx;
+        m.y += m.vy;
+        if (m.x < -10) m.x = w + 10;
+        if (m.x > w + 10) m.x = -10;
+        if (m.y < -10) m.y = h + 10;
+        if (m.y > h + 10) m.y = -10;
+
+        ctx.beginPath();
+        ctx.arc(m.x, m.y, m.r, 0, Math.PI * 2);
+        ctx.fillStyle = `rgba(242, 242, 242, ${m.a})`;
+        ctx.fill();
+      }
+      rafId = requestAnimationFrame(tick);
+    }
+
+    initCanvas();
+    tick();
+
+    let resizeTimer;
+    window.addEventListener('resize', () => {
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(() => {
+        initCanvas();
+        onScroll();
+      }, 150);
+    });
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) cancelAnimationFrame(rafId);
+      else tick();
+    });
+  }
 })();
 </script>
-
 </body>
 </html>
