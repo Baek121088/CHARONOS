@@ -1,3 +1,19 @@
+> [!IMPORTANT]
+> ## CHARONOS 1의 개발은 중단되었으며, CHARONOS 2.0에서 계속됩니다
+>
+> **[CHARONOS 2.0 저장소](https://github.com/Baek121088/CHARONOS2)** · **[다운로드](https://github.com/Baek121088/CHARONOS2/releases)**
+>
+> 이 저장소에는 더 이상 새 기능이나 수정이 올라오지 않습니다. CHARONOS 2.0은 처음부터 새로 만든 버전입니다.
+>
+> - **향상된 인터페이스**: 화면을 새로 디자인해 더 깔끔하고 보기 편합니다.
+> - **빠른 로딩 속도**: 프로그램과 영상이 더 빠르게 열립니다.
+> - **애니메이터 친화적인 UI**: 프레임 탐색, 비교, 주석, 어니언 스킨을 작업 흐름에 맞게 배치했습니다.
+> - **다양한 내보내기**: MP4(H.264, H.265, AV1), ProRes, DNxHR, GIF, 이미지, 오디오를 지원합니다.
+> - **4개 언어 지원**: 한국어, English, 日本語, 简体中文
+> - **간편한 설치**: 설치 화면에서 언어와 초기 설정을 바로 고를 수 있습니다.
+>
+> CHARONOS 2.0은 아직 개발 중이며 계속 나아지고 있습니다. CHARONOS 1보다 더 나은 경험을 보장합니다.
+
 # CHARONOS
 
 <img width="2559" height="1379" alt="image" src="https://github.com/user-attachments/assets/3507a3f7-b206-4a24-9f8c-5c24b8885e37" />
