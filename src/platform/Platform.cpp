@@ -15,6 +15,7 @@
 #include <QJniEnvironment>
 #include <QJniObject>
 #include <QCoreApplication>
+#include <QtCore/private/qandroidextras_p.h>
 #include <unistd.h>
 #endif
 
@@ -140,6 +141,52 @@ void requestStorageAccess()
 #ifdef Q_OS_ANDROID
     QJniObject activity = QNativeInterface::QAndroidApplication::context();
     QJniObject::callStaticMethod<void>(kHelper, "requestStorageAccess", "(Landroid/content/Context;)V", activity.object());
+#endif
+}
+
+void pickMediaFiles(const std::function<void(const QStringList&)>& done)
+{
+#ifdef Q_OS_ANDROID
+    constexpr int kPickRequest = 7302;  // must match CHARONOSHelper.REQUEST_PICK_MEDIA
+    const QJniObject intent = QJniObject::callStaticObjectMethod(kHelper, "mediaPickerIntent",
+                                                                 "()Landroid/content/Intent;");
+    if (!intent.isValid()) {
+        done({});
+        return;
+    }
+    QtAndroidPrivate::startActivity(intent, kPickRequest,
+                                    [done](int, int resultCode, const QJniObject& data) {
+        if (resultCode != -1 /* Activity.RESULT_OK */ || !data.isValid()) {  // cancelled
+            done({});
+            return;
+        }
+        QJniEnvironment env;
+        const QJniObject context = QNativeInterface::QAndroidApplication::context();
+        const QJniObject result = QJniObject::callStaticObjectMethod(
+            kHelper, "resolvePickedFiles",
+            "(Landroid/content/Context;Landroid/content/Intent;)[Ljava/lang/String;",
+            context.object(), data.object());
+        if (env.checkAndClearExceptions() || !result.isValid()) {
+            done({});
+            return;
+        }
+        QStringList files;
+        auto array = result.object<jobjectArray>();
+        const jsize count = env->GetArrayLength(array);
+        for (jsize i = 0; i < count; ++i) {
+            auto item = static_cast<jstring>(env->GetObjectArrayElement(array, i));
+            if (!item) continue;
+            const char* utf = env->GetStringUTFChars(item, nullptr);
+            if (utf) {
+                files << QString::fromUtf8(utf);
+                env->ReleaseStringUTFChars(item, utf);
+            }
+            env->DeleteLocalRef(item);
+        }
+        done(files);
+    });
+#else
+    Q_UNUSED(done);
 #endif
 }
 

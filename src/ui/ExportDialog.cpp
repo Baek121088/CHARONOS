@@ -1,5 +1,7 @@
 #include "ExportDialog.h"
 #include "Lang.h"
+#include "Metrics.h"
+#include "export/VideoEncoder.h"
 #include "platform/Platform.h"
 
 #include <QBoxLayout>
@@ -27,6 +29,7 @@
 #include <QSignalBlocker>
 #include <QSettings>
 #include <QTabWidget>
+#include <QVector>
 
 namespace {
 
@@ -64,10 +67,44 @@ const FormatInfo kFormats[] = {
       "Small stills for sharing, one file per frame.", "공유하기 좋은 작은 이미지, 프레임마다 한 파일.", "", 0.6, false },
     { ExportJob::Format::TiffSequence, ImageSeq, "TIFF (uncompressed)", "TIFF (무압축)",
       "Uncompressed stills for compositing and print.", "합성과 인쇄용 무압축 이미지.", "", 8.0, false },
+    // Appended after the 1.x entries so saved format indices stay valid.
+    { ExportJob::Format::Mp4Auto, Mp4, "Auto (best for this GPU)", "자동 (이 GPU에 최적)",
+      "Picks AV1, HEVC or H.264 — hardware first, then software.", "AV1, HEVC, H.264 중 가장 좋은 인코더를 자동 선택합니다. 하드웨어 우선, 없으면 소프트웨어.", "mp4", 14.0, false },
+    { ExportJob::Format::Mp4H264Auto, Mp4, "H.264 (Auto: GPU / CPU)", "H.264 (자동: GPU / CPU)",
+      "H.264 with the best available encoder: NVENC, QSV, AMF, then x264.", "사용 가능한 최적 인코더로 H.264: NVENC, QSV, AMF, 그다음 x264.", "mp4", 16.0, false },
+    { ExportJob::Format::Mp4HevcAuto, Mp4, "H.265 / HEVC (Auto: GPU / CPU)", "H.265 / HEVC (자동: GPU / CPU)",
+      "HEVC hardware when available, otherwise x265.", "HEVC 하드웨어가 있으면 사용하고, 없으면 x265.", "mp4", 11.0, false },
+    { ExportJob::Format::Mp4Av1Auto, Mp4, "AV1 (Auto: GPU / CPU)", "AV1 (자동: GPU / CPU)",
+      "AV1 via NVENC, QSV or AMF; falls back to SVT-AV1.", "NVENC, QSV, AMF의 AV1을 사용하고, 없으면 SVT-AV1.", "mp4", 8.0, false },
+    { ExportJob::Format::Mp4Av1Svt, Mp4, "AV1 (CPU SVT-AV1)", "AV1 (CPU SVT-AV1)",
+      "Software AV1 that works on any machine (slower).", "모든 PC에서 동작하는 소프트웨어 AV1 (느림).", "mp4", 8.0, false },
 };
 constexpr int kFormatCount = int(sizeof kFormats / sizeof kFormats[0]);
 
-bool formatAvailable(int i) { return !(Platform::isAndroid() && kFormats[i].nvidia); }
+bool formatAvailable(int i)
+{
+    if (Platform::isAndroid() && kFormats[i].nvidia) return false;
+    switch (kFormats[i].format) {
+    case ExportJob::Format::Mp4Nvenc: return VideoEncoder::available(VideoEncoder::Codec::H264Nvenc);
+    case ExportJob::Format::Mp4HevcNvenc: return VideoEncoder::available(VideoEncoder::Codec::HevcNvenc);
+    case ExportJob::Format::Mp4HevcAuto: return VideoEncoder::available(VideoEncoder::Codec::HevcAuto);
+    case ExportJob::Format::Mp4Av1Auto: return VideoEncoder::available(VideoEncoder::Codec::Av1Auto);
+    case ExportJob::Format::Mp4Av1Svt: return VideoEncoder::available(VideoEncoder::Codec::Av1Svt);
+    default: return true;  // H.264 (MPEG-4 fallback), Auto, ProRes, image sequences
+    }
+}
+
+// Settings > Playback > Export encoding stores export/codec = auto|h264|hevc|av1.
+int preferredFormatIndex(const QString& codec)
+{
+    const ExportJob::Format wanted = codec == "h264" ? ExportJob::Format::Mp4H264Auto
+                                     : codec == "hevc" ? ExportJob::Format::Mp4HevcAuto
+                                     : codec == "av1"  ? ExportJob::Format::Mp4Av1Auto
+                                                       : ExportJob::Format::Mp4Auto;
+    for (int i = 0; i < kFormatCount; ++i)
+        if (kFormats[i].format == wanted) return i;
+    return 0;
+}
 
 QLabel* key(const QString& text)
 {
@@ -78,7 +115,7 @@ QLabel* key(const QString& text)
 
 QLabel* sectionTitle(const QString& text)
 {
-    auto* l = new QLabel(text.toUpper());
+    auto* l = new QLabel(text);
     l->setObjectName("SectionTitle");
     return l;
 }
@@ -89,8 +126,8 @@ QWidget* section(const QString& title, QLayout* content)
     box->setObjectName("Section");
     box->setAttribute(Qt::WA_StyledBackground);
     auto* v = new QVBoxLayout(box);
-    v->setContentsMargins(14, 10, 14, 12);
-    v->setSpacing(8);
+    v->setContentsMargins(Ui::space4, Ui::space3, Ui::space4, Ui::space3);
+    v->setSpacing(Ui::space2);
     v->addWidget(sectionTitle(title));
     v->addLayout(content);
     return box;
@@ -117,8 +154,9 @@ QString formatSize(double bytes)
 QString defaultFolder()
 {
     const QString saved = QSettings().value("export/dir").toString();
-    // 1.x shipped with a developer folder as the default; never offer that on other machines.
-    if (saved.isEmpty() || saved.startsWith(QLatin1String("F:/Codex"), Qt::CaseInsensitive)) return Platform::exportDir();
+    // Never offer a stored export folder that no longer exists (this also covers the old
+    // 1.x developer folder).
+    if (saved.isEmpty() || !QDir(saved).exists()) return Platform::exportDir();
     return saved;
 }
 
@@ -134,6 +172,8 @@ ExportDialog::ExportDialog(const Ranges& ranges, QWidget* parent)
 
     m_notes = new QCheckBox(L("Annotations", "주석"));
     m_notes->setChecked(settings.value("export/notes", true).toBool());
+    m_outside = new QCheckBox(L("Include annotations outside the video", "영상 밖의 주석 포함"));
+    m_outside->setChecked(settings.value("export/outside", true).toBool());
     m_caption = new QCheckBox(L("Clip name and frame number", "클립 이름과 프레임 번호"));
     m_caption->setChecked(settings.value("export/caption", false).toBool());
     m_tracks = new QCheckBox(L("Motion trails", "트래킹 커브"));
@@ -187,6 +227,7 @@ ExportDialog::ExportDialog(const Ranges& ranges, QWidget* parent)
         QSettings s;
         s.setValue("export/format", formatIndex());
         s.setValue("export/notes", m_notes->isChecked());
+        s.setValue("export/outside", m_outside->isChecked());
         s.setValue("export/caption", m_caption->isChecked());
         s.setValue("export/tracks", m_tracks->isChecked());
         s.setValue("export/audio", m_audio->isChecked());
@@ -232,8 +273,14 @@ ExportDialog::ExportDialog(const Ranges& ranges, QWidget* parent)
     v->addWidget(line);
     v->addLayout(footer);
 
-    // initial values
-    setFormatIndex(std::clamp(settings.value("export/format", 0).toInt(), 0, kFormatCount - 1));
+    // initial values: the Settings codec preference wins for MP4; ProRes/sequences keep the
+    // last explicit choice because the preference does not describe them.
+    const int savedFormat = std::clamp(settings.value("export/format", 0).toInt(), 0, kFormatCount - 1);
+    setFormatIndex(savedFormat);
+    if (kFormats[savedFormat].container == Mp4) {
+        const int preferred = preferredFormatIndex(settings.value("export/codec", "auto").toString());
+        if (preferred != savedFormat && formatAvailable(preferred)) setFormatIndex(preferred);
+    }
     m_name->setText(m_ranges.suggestedName);
     updateOutputSuffix();
 
@@ -260,7 +307,7 @@ ExportDialog::ExportDialog(const Ranges& ranges, QWidget* parent)
     updateSummary();
 
     if (narrow || Platform::isAndroid()) setWindowState(Qt::WindowMaximized);
-    else resize(1060, 640);
+    else resize(1140, 680);
 }
 
 QWidget* ExportDialog::buildPresets()
@@ -383,7 +430,7 @@ QWidget* ExportDialog::buildVideoTab()
             codecHint->setText(L(kFormats[f].hint, kFormats[f].hintKo));
     });
     auto* format = new QFormLayout;
-    format->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    format->setLabelAlignment(Qt::AlignLeft | Qt::AlignVCenter);
     format->setHorizontalSpacing(14);
     format->addRow(key(L("Format", "형식")), m_container);
     format->addRow(key(L("Codec", "코덱")), m_codec);
@@ -406,6 +453,7 @@ QWidget* ExportDialog::buildVideoTab()
     rangeRow->addStretch(1);
     m_rangeGroup->button(m_ranges.hasLoop ? 2 : 0)->setChecked(true);
     m_rangeLabel = new QLabel;
+    m_rangeLabel->setWordWrap(true);
     m_rangeLabel->setObjectName("Muted");
     auto* rangeBox = new QVBoxLayout;
     rangeBox->addLayout(rangeRow);
@@ -428,12 +476,13 @@ QWidget* ExportDialog::buildVideoTab()
     fpsRow->addWidget(m_fps);
     auto* fpsHint = new QLabel(L("timeline %1 fps · other rates speed the sound up or down", "타임라인 %1 fps · 다르게 하면 소리도 같은 비율로 빨라지거나 느려짐").arg(m_ranges.fps, 0, 'f', 3));
     fpsHint->setObjectName("Muted");
+    fpsHint->setWordWrap(true);
     fpsRow->addWidget(fpsHint, 1);
     m_margin = new QComboBox;
     m_margin->addItems({ "0%", "10%", "25%", "50%", "100%" });
     m_margin->setToolTip(L("Extra canvas around the video for annotations outside its edges", "영상 바깥의 주석을 내보내기 위한 추가 캔버스 여백"));
     auto* frame = new QFormLayout;
-    frame->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    frame->setLabelAlignment(Qt::AlignLeft | Qt::AlignVCenter);
     frame->setHorizontalSpacing(14);
     frame->addRow(key(L("Resolution", "해상도")), scaleRow);
     frame->addRow(key(L("Frame rate", "프레임 레이트")), fpsRow);
@@ -468,6 +517,7 @@ QWidget* ExportDialog::buildOverlaysTab()
     v->setSpacing(12);
     auto* burn = new QVBoxLayout;
     burn->addWidget(m_notes);
+    burn->addWidget(m_outside);
     burn->addWidget(m_tracks);
     burn->addWidget(m_caption);
     m_filter->setVisible(!m_ranges.filterName.isEmpty());
@@ -494,9 +544,9 @@ QWidget* ExportDialog::buildSummary()
     auto* panel = new QWidget;
     panel->setObjectName("ExportSummary");
     panel->setAttribute(Qt::WA_StyledBackground);
-    panel->setFixedWidth(280);
+    panel->setFixedWidth(300);
     auto* v = new QVBoxLayout(panel);
-    v->setContentsMargins(14, 12, 14, 14);
+    v->setContentsMargins(16, 14, 16, 16);
     v->setSpacing(10);
     v->addWidget(sectionTitle(L("Summary", "요약")));
     auto* preview = new QLabel;
@@ -527,8 +577,17 @@ void ExportDialog::refreshCodecs()
     {
         const QSignalBlocker block(m_codec);
         m_codec->clear();
+        // Auto/family entries first, then the explicit 1.x entries; indices are unchanged.
+        QVector<int> order;
+        const ExportJob::Format first[] = { ExportJob::Format::Mp4Auto, ExportJob::Format::Mp4H264Auto,
+                                            ExportJob::Format::Mp4HevcAuto, ExportJob::Format::Mp4Av1Auto,
+                                            ExportJob::Format::Mp4Av1Svt };
+        for (ExportJob::Format f : first)
+            for (int i = 0; i < kFormatCount; ++i)
+                if (kFormats[i].format == f && kFormats[i].container == container && formatAvailable(i)) order << i;
         for (int i = 0; i < kFormatCount; ++i)
-            if (kFormats[i].container == container && formatAvailable(i))
+            if (!order.contains(i) && kFormats[i].container == container && formatAvailable(i)) order << i;
+        for (int i : order)
             m_codec->addItem(Platform::isAndroid() && i == 0 ? L("MPEG-4 (high quality)", "MPEG-4 (고화질)") : L(kFormats[i].codec, kFormats[i].codecKo), i);
         m_codec->setCurrentIndex(std::max(0, m_codec->findData(keep)));
     }
@@ -568,6 +627,7 @@ QString ExportDialog::output() const
 double ExportDialog::fps() const { return m_fps->value(); }
 double ExportDialog::scale() const { return QList<double>{ 1.0, 0.75, 0.5, 0.25 }.value(m_scale->currentIndex(), 1.0); }
 bool ExportDialog::notes() const { return m_notes->isChecked(); }
+bool ExportDialog::includeOutside() const { return m_outside->isChecked(); }
 bool ExportDialog::caption() const { return m_caption->isChecked(); }
 bool ExportDialog::tracks() const { return m_tracks->isChecked(); }
 bool ExportDialog::audio() const { return m_audio->isChecked() && m_audio->isEnabled(); }
@@ -652,7 +712,9 @@ void ExportDialog::updateSummary()
     const double seconds = n / std::max(1.0, m_fps->value());
     m_rangeLabel->setText(L("Frames %1 – %2  ·  %3 frames  ·  %4", "프레임 %1 – %2  ·  %3프레임  ·  %4")
                               .arg(a).arg(b).arg(n).arg(timecode(n, m_fps->value())) +
-                          (m_rangeGroup->checkedId() == 1 && !m_ranges.clipName.isEmpty() ? QStringLiteral("  ·  ") + m_ranges.clipName : QString()));
+                          (m_rangeGroup->checkedId() == 1 && !m_ranges.clipName.isEmpty()
+                               ? QStringLiteral("  ·  ") + QFontMetrics(m_rangeLabel->font()).elidedText(m_ranges.clipName, Qt::ElideMiddle, 200)
+                               : QString()));
 
     QSize out;
     if (m_ranges.size.isValid() && !m_ranges.size.isEmpty()) {

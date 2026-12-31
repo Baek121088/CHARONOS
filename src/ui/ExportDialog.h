@@ -45,6 +45,7 @@ public:
     double fps() const;
     double scale() const;
     bool notes() const;
+    bool includeOutside() const;
     bool caption() const;
     bool tracks() const;
     bool audio() const;
@@ -53,7 +54,8 @@ public:
     double margin() const;
 
     // Index into the format table (presets store it): 0 MP4 H.264, 1 MP4 H.264 NVENC,
-    // 2 MP4 H.265 NVENC, 3 MOV ProRes 422 HQ, 4 PNG, 5 JPG, 6 TIFF sequence.
+    // 2 MP4 H.265 NVENC, 3 MOV ProRes 422 HQ, 4 PNG, 5 JPG, 6 TIFF sequence,
+    // 7 MP4 Auto, 8 MP4 H.264 auto, 9 MP4 H.265 auto, 10 MP4 AV1 auto, 11 MP4 AV1 SVT.
     int formatIndex() const;
     void setFormatIndex(int index);
 
@@ -82,6 +84,7 @@ private:
     QPushButton* m_deletePreset = nullptr;
     QDoubleSpinBox* m_fps = nullptr;
     QCheckBox* m_notes = nullptr;
+    QCheckBox* m_outside = nullptr;
     QCheckBox* m_caption = nullptr;
     QCheckBox* m_tracks = nullptr;
     QCheckBox* m_audio = nullptr;

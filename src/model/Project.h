@@ -3,6 +3,7 @@
 #include "Annotation.h"
 #include "Track.h"
 #include "ReviewRange.h"
+#include "Adjust.h"
 
 #include <QStringList>
 
@@ -10,15 +11,17 @@
 #include <optional>
 
 struct MediaRef {
-    enum class Kind { None, Video, ImageSequence, Canvas };
+    enum class Kind { None, Video, ImageSequence, Canvas, Model3D };
     Kind kind = Kind::None;
-    QString path;        // video file (absolute)
+    QString path;        // video or 3D model file (absolute)
     QStringList frames;  // image sequence files (absolute)
     int width = 0;
     int height = 0;
     QString fileName;    // display name / relink hint
+    QColor canvasColor = Qt::white;  // 2D animation canvas background
 
     bool isSequence() const { return kind == Kind::ImageSequence; }
+    bool isModel3D() const { return kind == Kind::Model3D; }
     QString firstFile() const { return isSequence() ? frames.value(0) : path; }
     bool exists() const;
 };
@@ -34,8 +37,10 @@ struct Source {
     int frameCount = 0;  // cached from the decoder, informational
     std::map<int, AnnotationList> annotations;
     std::map<int, AnnotationList> bookmarks;
-    std::map<int, QString> notes;  // review notes per source frame (Window > Frame Notes)
+    std::map<int, QString> notes;  // review notes per source frame (Window > Frame Notes); Markdown
+    std::map<int, QString> noteTitles;  // optional title of a note (Item #33); only frames that have a note
     QVector<Track> tracks;
+    AdjustStack adjust;  // the source's own fx (1.2.9 stage 4): every clip of it, and the source on its own
 
     struct Entry {
         const Annotation* annotation;
@@ -46,6 +51,17 @@ struct Source {
     std::optional<AnnotationList> explicitAt(int frame) const;
     void setExplicit(int frame, std::optional<AnnotationList> list);
     AnnotationList& editable(int frame, bool explicitOnly = false);  // materializes inherited annotations into this frame
+    // Reorders the frames of this source. `order[j]` is the old frame index shown at new position j
+    // and must be a permutation of 0..frameCount-1. The sparse annotation map is rebuilt by
+    // re-diffing the *effective* content, so the rendered result is preserved exactly while the
+    // map stays minimal (one explicit key per content change) instead of duplicating a list per
+    // frame. Returns false when the order is not a valid permutation.
+    bool reorderFrames(const QVector<int>& order);
+    // Removes one frame and closes the gap: the frame sequence becomes 0..frameCount-2 with the
+    // remaining frames' effective content shifted up. The sparse map is rebuilt by re-diffing, so
+    // no explicit empty keys are invented and nothing is duplicated per frame.
+    bool deleteFrame(int frame);
+    static bool annotationsEqual(const AnnotationList& a, const AnnotationList& b);
     QVector<int> annotatedFrames() const;
     QVector<ReviewRange> reviewRanges(qint64 count) const;
     int keyAt(int frame) const;  // explicit frame whose annotations show at this frame, or -1
@@ -80,6 +96,7 @@ struct TimelineClip {
     double scale = 1.0;
     double posX = 0.0, posY = 0.0;  // offset in canvas widths / heights
     BlendMode blend = BlendMode::Normal;
+    AdjustStack adjust;    // 1.2.9: non-destructive picture adjustments (fx), see Adjust.h
     // sound
     double gainDb = 0.0;
     bool muted = false;
@@ -112,7 +129,7 @@ struct TrackState {
 };
 
 struct TimelineDoc {
-    QString name = QStringLiteral("Default Timeline");
+    QString name = QStringLiteral("Session 1");
     QVector<TimelineClip> clips;  // video and audio clips, each at its own track and start frame
     double fps = 24.0;
     bool loopEnabled = false;
@@ -168,22 +185,111 @@ struct TimelineDoc {
     }
 };
 
+// One editing session: its own sources, timeline and folders. Switching sessions swaps the
+// Project's active sources/timeline (existing code keeps using m_project.timeline / .sources).
+struct Session;
+
+struct Layer {
+    QString id;
+    QString name;
+    bool visible = true;
+    bool locked = false;
+    double opacity = 1.0;
+};
+
+// Layer-stack helpers shared by the model, the panels and the renderer. The stack is stored
+// top-first (index 0 paints last / on top), matching the Layers panel order.
+namespace layers {
+
+QString defaultId();                 // stable id of the implicit default layer
+Layer makeDefault();                 // "Layer 1", visible, unlocked, opaque
+void ensure(Session& s);             // create the default layer if the stack is empty
+bool visible(const Session& s, const QString& id);   // unknown id = visible (legacy)
+bool locked(const Session& s, const QString& id);    // unknown id = unlocked
+double opacity(const Session& s, const QString& id); // unknown id = opaque
+// First visible layer, optionally skipping one; empty when every layer is hidden.
+QString firstVisibleId(const Session& s, const QString& exclude = QString());
+// Move `id` to the top of the stack (used when a layer becomes active).
+void raise(Session& s, const QString& id);
+
+} // namespace layers
+
+struct Session {
+    QString id;
+    QString name = QStringLiteral("Session 1");
+    QVector<Source> sources;
+    TimelineDoc timeline;
+    QStringList folders;  // per-session bin folders
+    QVector<Layer> layers;  // Photoshop-style layer stack (index 0 = top of the stack)
+    QString activeLayerId;  // the layer new drawings go to; empty = first layer
+    // Compare-mode annotations: one independent canvas per compare mode (Wipe, SideBySide,
+    // TopBottom, Blend). These are separate from source annotations — compare-mode edits only
+    // show in compare mode, normal-mode edits only show in normal mode.
+    std::map<int, AnnotationList> compareCanvases[5];  // frame -> annotations, per mode (Item #41: + Grid)
+
+    // Layer stack helpers. A layer with no id is never valid; `find` returns nullptr for unknown ids
+    // so callers can fall back to "always visible / editable" for legacy annotations.
+    Layer* layer(const QString& id);
+    const Layer* layer(const QString& id) const;
+    int layerIndex(const QString& id) const;
+    Layer* activeLayer();
+    const Layer* activeLayer() const;
+    QString effectiveActiveId() const;  // activeLayerId, or the first layer's id, or defaultLayerId()
+};
+
 class Project {
 public:
     static constexpr const char* kExtension = "frvm";
+    static constexpr int kFormatVersion = 8;
+
+    // Generous parse limits: they stop crafted projects from exhausting memory/CPU while leaving
+    // normal large projects (and ~4 h media) far below the caps.
+    static constexpr int kMaxSources = 4096;
+    static constexpr int kMaxTotalSources = 16384;
+    static constexpr int kMaxFrames = 1000000;
+    static constexpr int kMaxAnnotationsPerFrame = 100000;
+    static constexpr int kMaxSessions = 256;
+    static constexpr int kMaxLayers = 256;
+    static constexpr int kMaxFolders = 10000;
+    static constexpr int kMaxTimelineClips = 1000000;
+    static constexpr int kMaxTrackPoints = 1000000;
+    // Loading takes roughly 8x the file size in memory, so 256 MB keeps a project near 2 GB.
+    static constexpr qint64 kMaxProjectBytes = qint64(256) * 1024 * 1024;
 
     QStringList folders;
     QVector<Source> sources;
     TimelineDoc timeline;
+    // Multiple sessions (v5+). The active session's data is mirrored into sources/timeline above
+    // so all existing code works unchanged; switchSession() performs the swap.
+    QVector<Session> sessions;
+    int currentSession = -1;  // -1 = legacy (no sessions array); 0+ = active session index
 
     Source* find(const QString& id);
     const Source* find(const QString& id) const;
     static QString newSourceId();
 
+    // Session management
+    void ensureSession();  // create a default session if none exist (legacy projects)
+    void switchSession(int index);  // save current into sessions[currentSession], load target
+    void loadSession(int index);    // load target without saving the live fields (deleted session)
+    int sessionCount() const { return sessions.size(); }
+    const Session& session() const { return hasSessions() ? sessions.at(currentSession) : emptySession(); }
+    Session& session() { return sessions[currentSession]; }
+    bool hasSessions() const { return currentSession >= 0 && currentSession < sessions.size(); }
+    static const Session& emptySession()
+    {
+        static const Session empty;  // safe fallback for legacy projects with no session yet
+        return empty;
+    }
+
     bool save(const QString& path, QString* error) const;
-    bool load(const QString& path, QString* error);  // .frvm v3/v4 and legacy Electron .json
+    bool load(const QString& path, QString* error);  // .frvm v3/v4/v5 and legacy Electron .json
+    // After load: guarantee every session has a layer stack and every annotation belongs to one.
+    // Runs once per load; never rewrites existing layer ids or annotation geometry.
+    void migrateLayers();
 
 private:
     QJsonObject toJson(const QString& projectPath) const;
     void fromJson(const QJsonObject& o, const QString& projectPath);
+    bool loadUnguarded(const QString& path, QString* error);
 };

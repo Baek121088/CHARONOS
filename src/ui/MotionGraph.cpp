@@ -20,9 +20,9 @@
 
 namespace {
 
-const QColor kX(0xe5, 0x72, 0x66);
-const QColor kY(0x7c, 0xc4, 0x8a);
-const QColor kSpeed(0xd9, 0x77, 0x57, 150);
+const QColor kX(0xfa, 0xf9, 0xf5);
+const QColor kY(0xb4, 0xb1, 0xa8);
+const QColor kSpeed(0x8a, 0x87, 0x80, 170);
 
 QFont mono(int px)
 {
@@ -139,9 +139,9 @@ public:
         p.setFont(mono(9));
         for (int k : a.keys) {
             const double x = xFor(k);
-            p.setPen(QPen(QColor(0xf2, 0xc9, 0x4c, 200), 1, Qt::DashLine));
+            p.setPen(QPen(QColor(Pal::textDim.red(), Pal::textDim.green(), Pal::textDim.blue(), 150), 1, Qt::DashLine));
             p.drawLine(QPointF(x, r.top()), QPointF(x, r.bottom()));
-            p.setPen(QColor(0xf2, 0xc9, 0x4c));
+            p.setPen(Pal::textDim);
             p.drawText(QPointF(x + 2, r.top() + 10), QString::number(k));
         }
         // frame labels
@@ -163,7 +163,7 @@ public:
             const bool key = std::binary_search(a.keys.begin(), a.keys.end(), s.frame);
             const bool now = s.frame == g->m_current;
             const double h = key ? 11 : 6;
-            p.setPen(QPen(now ? Pal::accent : key ? QColor(0xf2, 0xc9, 0x4c) : Pal::textDim, now ? 2.2 : 1.2));
+            p.setPen(QPen(now ? Pal::accent : key ? Pal::textStrong : Pal::textDim, now ? 2.2 : 1.2));
             p.drawLine(QPointF(x, sr.center().y() - h), QPointF(x, sr.center().y() + h));
         }
 
@@ -225,7 +225,7 @@ MotionGraph::MotionGraph(QWidget* parent)
     };
     m_showX = toggle(QStringLiteral("X"), kX, L("Horizontal position", "가로 위치"));
     m_showY = toggle(QStringLiteral("Y"), kY, L("Vertical position (up = up)", "세로 위치 (위 = 위)"));
-    m_showSpeed = toggle(L("Speed", "속도"), QColor(0xd9, 0x77, 0x57), L("Distance moved per frame", "프레임당 이동 거리"));
+    m_showSpeed = toggle(L("Speed", "속도"), kSpeed, L("Distance moved per frame", "프레임당 이동 거리"));
     bar->addStretch(1);
     auto* bookmark = new QToolButton;
     bookmark->setIcon(Icons::icon("bookmark"));

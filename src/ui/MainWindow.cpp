@@ -1,11 +1,15 @@
 #include "MainWindow.h"
 #include "Lang.h"
 
+#include "app/SecurityHelpers.h"
 #include "Icons.h"
+#include "Metrics.h"
 #include "Palette.h"
 #include "export/Exporter.h"
 #include "media/ImageSequenceSource.h"
 #include "model/AnnotationPainter.h"
+#include "model/Mesh3D.h"
+#include "ui/Viewport3D.h"
 #include "ui/ABDelegate.h"
 #include "ui/ExportDialog.h"
 #ifndef CHARONOS_LITE
@@ -18,17 +22,26 @@
 #include "media/VideoDecoder.h"
 #ifndef CHARONOS_LITE
 #include "ai/McpServer.h"
+#include "app/Open3DRelay.h"
+#include "plugins/PluginHost.h"
+#include "plugins/NullPluginRuntime.h"
+#include "plugins/PluginManagerDock.h"
 #endif
 #include "app/Edition.h"
 #include "app/UpdateChecker.h"
+#include "bridge/MayaPlayblastBridge.h"
+#include <QScopedValueRollback>
+
 #include "platform/Platform.h"
 #include "ui/CompareBar.h"
 #include "ui/MotionGraph.h"
+#include "ui/PlaybackResolution.h"
 #include "ui/TimelineEditor.h"
 #include <QDirIterator>
 #include <QDialogButtonBox>
 #include <QDebug>
 #include "ui/StrokePanel.h"
+#include "ui/PenSettingsPanel.h"
 #include "track/Tracker.h"
 #include "ui/Timeline.h"
 
@@ -50,11 +63,14 @@
 #include <QDropEvent>
 #include <QKeyEvent>
 #include <QPlainTextEdit>
+#include <QPalette>
 #include <QMimeData>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFormLayout>
+#include <QBuffer>
+#include <QImageReader>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QImageWriter>
@@ -65,16 +81,31 @@
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QPainter>
+#include <QPointer>
 #include <QProcess>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QNetworkRequest>
+#include <QEventLoop>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QCoreApplication>
 #include <QProgressDialog>
 #include <QPushButton>
 #include <QSet>
+#include <QScrollArea>
 #include <QSettings>
 #include <QStandardPaths>
 #include <QSlider>
+#include <QShortcut>
+#include <QAbstractSpinBox>
 #include <QSplitter>
+#include <QStackedWidget>
 #include <QTabWidget>
 #include <QThread>
+#include <QTimer>
+#include <cstdio>
 #include <QToolButton>
 #include <QTreeWidget>
 #include <QUrl>
@@ -85,10 +116,34 @@
 #include <QButtonGroup>
 #include <QRadioButton>
 #include <QResizeEvent>
+#include <QFrame>
 
 #include <atomic>
 
 namespace {
+
+// tools/maya next to the executable (or one level up in a build tree): the Maya plug-in lives there.
+QString mayaToolsDir()
+{
+    const QString appDir = QCoreApplication::applicationDirPath();
+    const QString rel = QStringLiteral("tools/maya/charonos_maya_plugin.py");
+    for (const QString& c : { appDir + QLatin1Char('/') + rel, QDir(appDir + QStringLiteral("/..")).absoluteFilePath(rel),
+                              QDir::current().absoluteFilePath(rel) })
+        if (QFileInfo::exists(c)) return QDir::cleanPath(QFileInfo(c).absolutePath());
+    return QDir::cleanPath(appDir + QStringLiteral("/tools/maya"));
+}
+
+// Run once in Maya's Script Editor: loads the CHARONOS plug-in (menu + shelf button) and marks it auto-load.
+QString mayaSetupSnippet()
+{
+    const QString plugin = QDir::toNativeSeparators(mayaToolsDir() + QStringLiteral("/charonos_maya_plugin.py"));
+    return QStringLiteral(
+               "import maya.cmds as cmds\n"
+               "p = r\"%1\"\n"
+               "cmds.loadPlugin(p)\n"
+               "cmds.pluginInfo(p, edit=True, autoload=True)\n")
+        .arg(plugin);
+}
 
 QString formatBytes(qint64 bytes)
 {
@@ -122,18 +177,26 @@ QIcon swatchIcon(const QColor& c)
 }
 
 // Built on use (not at static-init time) so they follow the UI language.
-QString mediaFilter()
+QString mediaFilter(bool include3d = false)
 {
-    return L("Media", "미디어") +
-           QStringLiteral(" (*.mp4 *.mov *.m4v *.mkv *.avi *.webm *.mxf *.wmv *.mpg *.mpeg *.gif "
-                          "*.png *.jpg *.jpeg *.bmp *.tif *.tiff *.webp *.tga);;") +
+    const QString videoImgs = QStringLiteral(
+        "*.mp4 *.mov *.m4v *.mkv *.avi *.webm *.mxf *.wmv *.mpg *.mpeg *.gif "
+        "*.png *.jpg *.jpeg *.bmp *.tif *.tiff *.webp *.tga");
+    const QString models3d = QStringLiteral("*.fbx *.obj *.usd *.usda *.usdc *.usdz *.abc *.stl");
+    if (include3d) {
+        return L("Media & 3D Models", "미디어 및 3D 모델") +
+               QStringLiteral(" (") + videoImgs + QLatin1Char(' ') + models3d + QStringLiteral(");;") +
+               L("3D Models", "3D 모델") + QStringLiteral(" (") + models3d + QStringLiteral(");;") +
+               L("All Files", "모든 파일") + QStringLiteral(" (*.*)");
+    }
+    return L("Media", "미디어") + QStringLiteral(" (") + videoImgs + QStringLiteral(");;") +
            L("All Files", "모든 파일") + QStringLiteral(" (*.*)");
 }
 
 QString projectFilter()
 {
-    return L("CHARONOS Project (*.frvm);;Older Project (*.json);;All Files (*.*)",
-             "CHARONOS 프로젝트 (*.frvm);;이전 버전 프로젝트 (*.json);;모든 파일 (*.*)");
+    return L("CHARONOS Project (*.frvm);;Older Project (*.mirup *.json);;All Files (*.*)",
+             "CHARONOS 프로젝트 (*.frvm);;이전 버전 프로젝트 (*.mirup *.json);;모든 파일 (*.*)");
 }
 
 QList<QPair<QString, QColor>> noteColors()
@@ -153,7 +216,7 @@ MainWindow::MainWindow(QWidget* parent)
 {
     QSettings settings;
     setObjectName("MainWindow");
-    m_alwaysOnTop = settings.value("window/alwaysOnTop", false).toBool();
+    m_alwaysOnTop = !Platform::isAndroid() && settings.value("window/alwaysOnTop", false).toBool();
     setWindowFlag(Qt::WindowStaysOnTopHint, m_alwaysOnTop);
     m_realtime = settings.value("realtimePlayback", false).toBool();
     {
@@ -174,6 +237,9 @@ MainWindow::MainWindow(QWidget* parent)
     m_clipBar = new ClipBar;
     m_view->setEndlessScrubbing(m_endlessScrubbing);
     m_timeline->setEndlessScrubbing(m_endlessScrubbing);
+    m_grid = std::make_unique<GridOverlay>();
+    m_grid->load();
+    m_view->setAnalysisGrid(m_grid.get());
 
     auto* viewerColumn = new QWidget;
     m_viewerColumn = viewerColumn;
@@ -184,7 +250,34 @@ MainWindow::MainWindow(QWidget* parent)
     m_compareBar->hide();
     vc->addWidget(m_clipBar);
     vc->addWidget(m_compareBar);
-    vc->addWidget(m_view, 1);
+    m_viewerStack = new QStackedWidget;
+    m_viewerStack->setObjectName(QStringLiteral("ViewerStack"));
+    m_viewerStack->addWidget(m_view);
+    m_viewport3d = new Viewport3DPanel;
+    m_viewerStack->addWidget(m_viewport3d);
+    // A QStackedWidget is as wide as its widest page, shown or not: the 3D viewport page
+    // (wide toolbars) kept the window from narrowing for a portrait clip. Only the shown page counts.
+    auto fitStackToPage = [this](int current) {
+        for (int i = 0; i < m_viewerStack->count(); ++i) {
+            QWidget* page = m_viewerStack->widget(i);
+            QSizePolicy p = page->sizePolicy();
+            p.setHorizontalPolicy(i == current ? QSizePolicy::Preferred : QSizePolicy::Ignored);
+            p.setVerticalPolicy(i == current ? QSizePolicy::Preferred : QSizePolicy::Ignored);
+            page->setSizePolicy(p);
+        }
+    };
+    fitStackToPage(m_viewerStack->currentIndex());
+    connect(m_viewerStack, &QStackedWidget::currentChanged, this, fitStackToPage);
+    m_viewerStack->setCurrentWidget(m_view);
+    connect(m_viewport3d, &Viewport3DPanel::switchTo2DRequested, this, [this] { setViewport3dActive(false); });
+    connect(m_viewport3d, &Viewport3DPanel::modelLoaded, this, [this](const QString& modelPath) {
+        const QString id = registerModel3DSource(modelPath);
+        if (!id.isEmpty()) {
+            m_activeModel3dId = id;
+            refreshProjectTree();
+        }
+    });
+    vc->addWidget(m_viewerStack, 1);
     vc->addWidget(m_timeline);
 
     m_toast = new QLabel(m_view);
@@ -198,6 +291,7 @@ MainWindow::MainWindow(QWidget* parent)
     m_leftSplit = left;
     left->setObjectName("LeftPanels");
     left->setChildrenCollapsible(false);
+    left->setMinimumWidth(240);
     left->addWidget(buildProjectPanel());
     left->addWidget(buildTimelinePanel());
     for (QWidget* panel : {m_projectPanel, m_timelinePanel}) {
@@ -245,14 +339,22 @@ MainWindow::MainWindow(QWidget* parent)
     addDockWidget(Qt::BottomDockWidgetArea, m_console);
     m_console->hide();
     connect(m_console, &ConsoleDock::commandEntered, this, &MainWindow::runConsoleCommand);
+    // Lite leaves out the multi-track timeline editor and the motion graph; the Easy 2D Animation
+    // frame strip and the Layers panel belong to every edition.
+    buildAnimPanel();
+    buildLayerPanel();
+    buildNotesPanel();
+    buildFxPanel();
 #ifndef CHARONOS_LITE
     buildTimelineEditor();
-#endif
-    buildNotesPanel();
-#ifndef CHARONOS_LITE
     buildMotionGraph();
 #endif
     buildMenus();
+
+#ifndef CHARONOS_LITE
+    // Plugin foundation: lazy discovery/load after the UI exists. A broken plugin
+    // is contained and logged; it never blocks startup.
+#endif
 
     connect(&m_media, &MediaLibrary::frameReady, this, &MainWindow::onFrameReady);
     connect(&m_media, &MediaLibrary::decodeFailed, this, [this](const QString&, qint64 index, const QString& msg) {
@@ -274,8 +376,12 @@ MainWindow::MainWindow(QWidget* parent)
         if (m_playing) stopPlayback();
         goToFrame(loc.segment->start + local);
     });
-    connect(m_view, &Viewport::annotationCreated, this, &MainWindow::onAnnotationCreated);
+    connect(m_view, &Viewport::annotationCreated, this, [this](Annotation a) { onAnnotationCreated(a); });
     connect(m_view, &Viewport::editStarted, this, &MainWindow::stopPlayback);
+    connect(m_view, &Viewport::editStarted, this, [this] { m_deleteContext = DeleteContext::View; });
+    connect(m_view, &Viewport::selectionChanged, this, [this](int count) {
+        if (count > 0) m_deleteContext = DeleteContext::View;
+    });
     connect(m_view, &Viewport::eraseBegin, this, [this] { m_eraseOpen = false; });
     connect(m_view, &Viewport::eraseAt, this, &MainWindow::onEraseAt);
     connect(m_view, &Viewport::eraseEnd, this, [this] {
@@ -283,7 +389,39 @@ MainWindow::MainWindow(QWidget* parent)
         m_eraseOpen = false;
     });
     connect(m_view, &Viewport::annotationsEdited, this, &MainWindow::onAnnotationsEdited);
+    connect(m_view, &Viewport::compareSlotAddRequested, this, &MainWindow::showCompareAddMenu);
+    connect(m_view, &Viewport::compareSplitRequested, this, [this] {
+        // Item #41 (10): one more compare window: A and B stay, the grid adds C and D panes.
+        if (m_compareMode != CompareMode::Off && m_compareMode != CompareMode::Grid) setCompareMode(CompareMode::Grid);
+    });
     connect(m_view, &Viewport::annotationsRemoved, this, &MainWindow::removeAnnotations);
+    // Item #41 (3): a colour / thickness chosen in the text or shape editor becomes the brush, so
+    // the next text or shape starts with it instead of the old default.
+    connect(m_view, &Viewport::brushPicked, this, [this](const QColor& color, double size) {
+        if (!color.isValid()) return;
+        m_color = color;
+        m_brushSize = size;
+        if (m_swatch) m_swatch->setIcon(swatchIcon(color));
+        if (m_viewport3d && m_viewport3d->canvas()) m_viewport3d->canvas()->setBrush(m_color, m_brushSize, m_brushOpacity);
+        QSettings s;
+        s.setValue("noteColor", color.name());
+        s.setValue("brushSize", size);
+    });
+    if (auto* c3d = m_viewport3d ? m_viewport3d->canvas() : nullptr) {
+        connect(c3d, &Viewport3DCanvas::annotationCreated, this, [this](Annotation a) { onAnnotationCreated(a); });
+        connect(c3d, &Viewport3DCanvas::editStarted, this, &MainWindow::stopPlayback);
+        connect(c3d, &Viewport3DCanvas::eraseBegin, this, [this] { m_eraseOpen = false; });
+        connect(c3d, &Viewport3DCanvas::eraseAt, this, &MainWindow::onEraseAt);
+        connect(c3d, &Viewport3DCanvas::eraseEnd, this, [this] {
+            if (m_eraseOpen) commitEdit();
+            m_eraseOpen = false;
+        });
+        connect(c3d, &Viewport3DCanvas::annotationsEdited, this, &MainWindow::onAnnotationsEdited);
+        connect(c3d, &Viewport3DCanvas::annotationsRemoved, this, &MainWindow::removeAnnotations);
+        connect(c3d, &Viewport3DCanvas::meshChanged, this, [this](const Mesh3D&) {
+            if (isViewport3dActive()) sync3DTimelineRange();
+        });
+    }
     connect(m_view, &Viewport::trackPlaced, this, &MainWindow::placeTrack);
     connect(m_view, &Viewport::trackMoved, this, &MainWindow::moveTrack);
     connect(m_view, &Viewport::trackSelected, this, [this](const QString& id) {
@@ -291,7 +429,23 @@ MainWindow::MainWindow(QWidget* parent)
         refreshAnnotations();
         refreshMotionGraph();
     });
-    connect(m_view, &Viewport::filesDropped, this, &MainWindow::openPaths);
+    connect(m_view, &Viewport::filesDropped, this, [this](const QStringList& paths) {
+        // 2D animation: dropping picture files inserts them as image annotations; anything else
+        // falls through to the normal media import so unrelated modes keep working.
+        if (isCanvasSolo()) {
+            QStringList rest;
+            for (const QString& p : paths) {
+                if (isSupportedImage(p))
+                    insertImageFile(p);
+                else
+                    rest << p;
+            }
+            if (rest.isEmpty()) return;
+            if (!rest.isEmpty()) openPaths(rest);
+            return;
+        }
+        openPaths(paths);
+    });
     connect(m_view, &Viewport::scrubBy, this, &MainWindow::scrubRelative);
     connect(m_timeline, &Timeline::scrubBy, this, &MainWindow::scrubRelative);
     connect(m_view, &Viewport::contextMenuAt, this, &MainWindow::showViewportMenu);
@@ -309,7 +463,6 @@ MainWindow::MainWindow(QWidget* parent)
     connect(m_view, &Viewport::zoomChanged, this, [this](double s) {
         m_zoomBtn->setText(QStringLiteral("%1%").arg(qRound(s * 100)));
     });
-    connect(m_view, &Viewport::activeSideChanged, m_compareBar, &CompareBar::setEditSide);
     connect(m_compareBar, &CompareBar::sourceAChosen, this, [this](const QString& id) {
         const Loc loc = locate(m_current);
         if (!loc || loc.source->id != id) chooseA(id);
@@ -321,12 +474,10 @@ MainWindow::MainWindow(QWidget* parent)
     connect(m_compareBar, &CompareBar::modeChosen, this, &MainWindow::setCompareMode);
     connect(m_compareBar, &CompareBar::syncByTimeChanged, this, &MainWindow::setCompareByTime);
     connect(m_compareBar, &CompareBar::offsetChanged, this, &MainWindow::setCompareOffset);
-    connect(m_compareBar, &CompareBar::editSideChosen, this, [this](int side) {
-        if (m_compareMode != CompareMode::Off) m_view->setActiveSide(side);
-    });
     connect(m_compareBar, &CompareBar::audioSourceChosen, this, [this](int mode) {
-        m_compareAudio = mode == 1 ? CompareAudio::A : mode == 2 ? CompareAudio::B : CompareAudio::Auto;
-        QSettings().setValue("audio/compare", mode == 1 ? "a" : mode == 2 ? "b" : "auto");
+        m_compareAudio = mode == 1 ? CompareAudio::A : mode == 2 ? CompareAudio::B
+                        : mode == 3 ? CompareAudio::Both : CompareAudio::Auto;
+        QSettings().setValue("audio/compare", mode == 1 ? "a" : mode == 2 ? "b" : mode == 3 ? "both" : "auto");
         if (m_playing) syncAudio(true);
         refreshWaveform();
     });
@@ -384,11 +535,16 @@ MainWindow::MainWindow(QWidget* parent)
     m_trackPoll.setInterval(40);
     connect(&m_trackPoll, &QTimer::timeout, this, &MainWindow::pollTracking);
 
+    // Fullscreen repaint debounce: wait until the window stops resizing, then draw the viewer once.
+    m_viewSettleTimer.setSingleShot(true);
+    m_viewSettleTimer.setInterval(120);
+    connect(&m_viewSettleTimer, &QTimer::timeout, this, &MainWindow::finishViewerStateChange);
+
     m_continueDrawing = settings.value("continueDrawing", false).toBool();
     m_drawingMode = settings.value("drawing/mode", false).toBool();
     {
         const int layout = settings.value("compare/layout", int(CompareMode::SideBySide)).toInt();
-        if (layout > int(CompareMode::Off) && layout <= int(CompareMode::Blend)) m_lastCompareMode = CompareMode(layout);
+        if (layout > int(CompareMode::Off) && layout <= int(CompareMode::Grid)) m_lastCompareMode = CompareMode(layout);
     }
     m_onion = settings.value("onion/on", false).toBool();
     m_onionMode = std::clamp(settings.value("onion/mode", 0).toInt(), 0, 1);
@@ -411,13 +567,17 @@ MainWindow::MainWindow(QWidget* parent)
     m_brushOpacity = settings.value("brushOpacity", 1.0).toDouble();
     m_view->setTextSize(m_textSize);
     m_onionBtn->setChecked(m_onion);
+    if (m_onionAction) m_onionAction->setChecked(m_onion);
     setVolume(settings.value("audio/volume", 0.8).toDouble());
     setMuted(settings.value("audio/muted", false).toBool());
 
-    m_penStyle = static_cast<Tool>(std::clamp(settings.value("penStyle", int(Tool::Pencil)).toInt(), int(Tool::Pencil), int(Tool::Highlighter)));
+    m_penStyle = static_cast<Tool>(std::clamp(settings.value("penStyle", int(Tool::Pen)).toInt(), int(Tool::Pencil), int(Tool::Highlighter)));
+    m_eraserMode = static_cast<EraserMode>(
+        std::clamp(settings.value("eraser/mode", int(EraserMode::Pixel)).toInt(), int(EraserMode::Object), int(EraserMode::Pixel)));
     setTool(Tool::Select);
     setColor(QColor::fromString(settings.value("noteColor", m_color.name()).toString()));
     setBrushSize(settings.value("brushSize", 3.0).toDouble());
+    applyPenSettings(PenSettings::load());
     m_view->setPlaceholder(L("Drop media or start File > New Project", "미디어를 놓거나 파일 > 새 프로젝트로 시작하세요"));
     resize(1600, 940);
     m_defaultState = saveState(kLayoutVersion);  // every dock hidden: Window > Reset Layout
@@ -433,15 +593,24 @@ MainWindow::MainWindow(QWidget* parent)
 #ifndef CHARONOS_LITE
     // Built-in MCP endpoint for AI assistants (local named pipe, this Windows user only).
     m_mcp = new McpServer(this);
-    if (settings.value("ai/mcpEnabled", true).toBool()) m_mcp->start();
+    if (settings.value("ai/mcpConsent", false).toBool() && settings.value("ai/mcpEnabled", false).toBool()) m_mcp->start();
     if (m_mcpAction) m_mcpAction->setChecked(m_mcp->isListening());
 #endif
 
     // New version on GitHub? Asked once per version; Help > Check for Updates any time.
     m_updates = new UpdateChecker(this);
+    m_mayaBridge = new MayaPlayblastBridge(this);
+    connect(m_mayaBridge, &MayaPlayblastBridge::enabledChanged, this, &MainWindow::syncMayaReceiveUi);
+    connect(m_mayaBridge, &MayaPlayblastBridge::playblastReceived, this, &MainWindow::handleMayaPlayblastReceived);
+    syncMayaReceiveUi(false);
+    // "CHARONOS.exe --open-3d <file>" from another process (Maya's Send to CHARONOS) lands here.
+    m_open3d = new Open3DServer(this);
+    connect(m_open3d, &Open3DServer::openRequested, this, &MainWindow::openModel3DPath);
+    m_open3d->listen();
     if (settings.value("update/autoCheck", true).toBool() && !qEnvironmentVariableIsSet("CHARONOS_NO_UPDATE_CHECK"))
         QTimer::singleShot(2500, this, [this] { m_updates->check(false); });
     updateResponsiveLayout();
+    initPluginHost();
 
     if (Platform::isAndroid()) {
         m_view->setPenOnlyDrawing(settings.value("touch/penOnly", true).toBool());
@@ -466,12 +635,87 @@ MainWindow::MainWindow(QWidget* parent)
     }
 }
 
+#ifndef CHARONOS_LITE
+bool MainWindow::startMcpStdio()
+{
+    if (!m_mcp) return false;
+    return m_mcp->startStdio();
+}
+#endif
+
+bool MainWindow::isMayaReceiveEnabled() const
+{
+    return m_mayaBridge && m_mayaBridge->isEnabled();
+}
+
+void MainWindow::setMayaReceiveEnabled(bool on, bool persist)
+{
+    if (!m_mayaBridge) return;
+    if (on && !m_mayaPluginEnabled) {
+        syncMayaReceiveUi(false);
+        return;
+    }
+    QString err;
+    if (!m_mayaBridge->setEnabled(on, &err)) {
+        syncMayaReceiveUi(false);
+        if (persist)
+            QSettings().setValue(QStringLiteral("maya/receiveEnabled"), false);
+        showToast(L("Failed to start Maya Receive on 127.0.0.1:%1: %2",
+                    "Maya 수신 시작 실패 (127.0.0.1:%1): %2")
+                      .arg(m_mayaBridge->port())
+                      .arg(err));
+        return;
+    }
+    syncMayaReceiveUi(m_mayaBridge->isEnabled());
+    if (persist) {
+        QSettings().setValue(QStringLiteral("maya/receiveEnabled"), m_mayaBridge->isEnabled());
+        if (m_mayaBridge->isEnabled()) {
+            showToast(L("Maya Playblast Receive ON (127.0.0.1:%1)",
+                        "Maya Playblast 수신 켜짐 (127.0.0.1:%1)").arg(m_mayaBridge->port()));
+        } else {
+            showToast(L("Maya Playblast Receive OFF", "Maya Playblast 수신 꺼짐"));
+        }
+    }
+}
+
+void MainWindow::syncMayaReceiveUi(bool on)
+{
+    if (m_mayaReceiveAction) {
+        const QSignalBlocker blocker(m_mayaReceiveAction);
+        m_mayaReceiveAction->setChecked(on);
+    }
+}
+
+void MainWindow::handleMayaPlayblastReceived(const QString& path, const QString& name, const QString& source)
+{
+    if (path.isEmpty()) return;
+    if (isViewport3dActive())
+        setViewport3dActive(false);
+
+    openPaths({ path });
+
+    if (isMinimized())
+        showNormal();
+    raise();
+    activateWindow();
+
+    const QString label = name.isEmpty() ? QFileInfo(path).completeBaseName() : name;
+    if (m_console) {
+        m_console->append(QStringLiteral("[MayaBridge] Received playblast from %1: %2")
+                              .arg(source.isEmpty() ? QStringLiteral("Maya") : source, path));
+    }
+    showToast(L("Maya Playblast received: %1", "Maya Playblast 수신됨: %1").arg(label));
+}
+
+
 MainWindow::~MainWindow()
 {
 #ifndef CHARONOS_LITE
     if (m_mcp) m_mcp->stop();
+    if (m_plugins) m_plugins->shutdown();
 #endif
     *m_audioCancel = true;  // long soundtrack decodes stop instead of holding up the exit
+    if (m_mayaBridge) m_mayaBridge->stop();
     if (m_trackJob) m_trackJob->cancel = true;
     if (m_trackThread) {
         m_trackThread->wait();
@@ -510,15 +754,14 @@ QWidget* MainWindow::panelHeader(const QString& title, QWidget* panel, QLabel** 
     auto* header = new QWidget;
     header->setObjectName("PanelHeader");
     header->setAttribute(Qt::WA_StyledBackground);
-    header->setFixedHeight(30);
+    header->setFixedHeight(Ui::panelHeaderHeight);
     auto* h = new QHBoxLayout(header);
-    h->setContentsMargins(10, 0, 4, 0);
+    h->setContentsMargins(Ui::space3, 0, Ui::space1, 0);
+    h->setSpacing(Ui::space2);
     auto* label = new QLabel(title);
     label->setObjectName("PanelTitle");
     auto* close = iconButton("close", L("Close Panel", "패널 닫기"), 22, 14);
-    connect(close, &QToolButton::clicked, panel, &QWidget::hide);
-    h->addSpacing(22);
-    h->addStretch(1);
+    connect(close, &QToolButton::clicked, this, [this, panel] { setPanelVisible(panel, false); });
     h->addWidget(label);
     h->addStretch(1);
     h->addWidget(close);
@@ -537,6 +780,7 @@ QWidget* MainWindow::buildProjectPanel()
     v->addWidget(panelHeader(QStringLiteral("Project View"), m_projectPanel));
 
     m_tree = new QTreeWidget;
+    m_tree->setObjectName(QStringLiteral("ProjectTree"));
     m_tree->setColumnCount(1);
     m_tree->setHeaderLabels({ L("Name", "이름") });
     m_tree->setItemDelegate(makeABDelegate(m_tree));
@@ -548,10 +792,30 @@ QWidget* MainWindow::buildProjectPanel()
     m_tree->setDragEnabled(true);
     m_tree->setDragDropMode(QAbstractItemView::DragDrop); // file imports are handled by eventFilter
     m_tree->setDefaultDropAction(Qt::CopyAction);
+    connect(m_tree, &QTreeWidget::itemPressed, this, [this](QTreeWidgetItem* item) {
+        if (item && item->data(0, RoleKind).toString() == "source") m_deleteContext = DeleteContext::Sources;
+    });
+    connect(m_tree, &QTreeWidget::itemClicked, this, [this](QTreeWidgetItem* item) {
+        if (!item) return;
+        if (item->data(0, RoleKind).toString() == "source") {
+            const QString id = item->data(0, RoleId).toString();
+            if (const Source* s = m_project.find(id); s && s->media.isModel3D())
+                openModel3DSource(id);
+        }
+    });
     connect(m_tree, &QTreeWidget::itemDoubleClicked, this, [this](QTreeWidgetItem* item) {
         const QString kind = item->data(0, RoleKind).toString();
-        if (kind == "source") setSolo(item->data(0, RoleId).toString());
-        if (kind == "timeline") setSolo(QString());
+        if (kind == "source") {
+            const QString id = item->data(0, RoleId).toString();
+            if (const Source* s = m_project.find(id); s && s->media.isModel3D()) openModel3DSource(id);
+            else setSolo(id);
+        } else if (kind == "session") {
+            setViewport3dActive(false);
+            switchToSession(item->data(0, RoleSessionIndex).toInt());
+        } else if (kind == "timeline") {
+            setViewport3dActive(false);
+            setSolo(QString());
+        }
     });
     connect(m_tree, &QTreeWidget::customContextMenuRequested, this, [this](const QPoint& pos) {
         QTreeWidgetItem* item = m_tree->itemAt(pos);
@@ -573,6 +837,47 @@ QWidget* MainWindow::buildProjectPanel()
             });
         } else if (kind == "source") {
             addSourceActions(menu, item->data(0, RoleId).toString(), -1);
+        } else if (kind == "session") {
+            const int idx = item->data(0, RoleSessionIndex).toInt();
+            menu.addAction(L("Rename...", "이름 바꾸기..."), this, [this, idx] {
+                if (idx < 0 || idx >= m_project.sessions.size()) return;
+                bool ok = false;
+                const QString name = QInputDialog::getText(this, L("Session Name", "세션 이름"), QString(), QLineEdit::Normal,
+                                                           m_project.sessions[idx].name, &ok);
+                if (!ok || name.trimmed().isEmpty()) return;
+                m_project.sessions[idx].name = name.trimmed();
+                if (idx == m_project.currentSession) {
+                    m_timelineTitle->setText(name.trimmed());
+                    m_project.timeline.name = name.trimmed();
+                }
+                setDirty(true); refreshProjectTree();
+            });
+            menu.addAction(L("Delete Session...", "세션 삭제..."), this, [this, idx] {
+                if (idx < 0 || idx >= m_project.sessions.size() || m_project.sessions.size() <= 1) {
+                    showToast(L("Cannot delete the last session", "마지막 세션은 삭제할 수 없습니다"));
+                    return;
+                }
+                if (QMessageBox::question(this, L("Delete Session", "세션 삭제"),
+                        L("Delete session \"%1\" and all its sources?", "\"%1\" 세션과 모든 소스를 삭제하시겠습니까?").arg(m_project.sessions[idx].name))
+                    != QMessageBox::Yes) return;
+                const bool active = idx == m_project.currentSession;
+                if (active) {
+                    // Commit pending edits before the session (and its live source ids) go away.
+                    m_view->commitEdits();
+                    if (m_pending) commitEdit();
+                }
+                m_project.sessions.remove(idx);
+                if (active) {
+                    // The live fields still hold the deleted session's data; load a surviving
+                    // session without writing those fields over it.
+                    const int target = std::min(idx, static_cast<int>(m_project.sessions.size()) - 1);
+                    m_project.currentSession = target;  // keep session() valid while switching
+                    switchToSession(target, false);
+                } else if (idx < m_project.currentSession) {
+                    --m_project.currentSession;
+                }
+                setDirty(true); refreshProjectTree();
+            });
         } else if (kind == "timeline") {
             menu.addAction(Icons::icon("film"), L("View Timeline", "타임라인 보기"), this, [this] { setSolo(QString()); });
             menu.addAction(L("Rename...", "이름 바꾸기..."), this, [this] {
@@ -591,6 +896,7 @@ QWidget* MainWindow::buildProjectPanel()
             menu.addAction(L("Open Project...", "프로젝트 열기..."), this, &MainWindow::openProjectDialog);
         }
         menu.addSeparator();
+        menu.addAction(Icons::icon("timeline-add"), L("New Session", "새 세션"), this, [this] { newSession(); });
         menu.addAction(L("New Folder...", "새 폴더..."), this, &MainWindow::addFolder);
         menu.addAction(L("Import Folder...", "폴더 가져오기..."), this, &MainWindow::importFolderDialog);
         menu.exec(m_tree->viewport()->mapToGlobal(pos));
@@ -605,13 +911,8 @@ QWidget* MainWindow::buildProjectPanel()
     f->setSpacing(2);
     auto* imp = iconButton("import", L("Import Media", "미디어 가져오기"), 26, 16);
     connect(imp, &QToolButton::clicked, this, &MainWindow::importDialog);
-    auto* addTl = iconButton("timeline-add", L("Add to Timeline", "타임라인에 추가"), 26, 16);
-    connect(addTl, &QToolButton::clicked, this, [this] {
-        QStringList ids;
-        for (QTreeWidgetItem* it : m_tree->selectedItems())
-            if (it->data(0, RoleKind).toString() == "source") ids << it->data(0, RoleId).toString();
-        if (!ids.isEmpty()) insertSources(ids, -1);
-    });
+    auto* addTl = iconButton("timeline-add", L("New Session", "새 세션"), 26, 16);
+    connect(addTl, &QToolButton::clicked, this, [this] { newSession(); });
     auto* cmp = iconButton("compare", L("Compare as B", "B로 비교"), 26, 16);
     connect(cmp, &QToolButton::clicked, this, [this] {
         for (QTreeWidgetItem* it : m_tree->selectedItems())
@@ -645,7 +946,8 @@ QWidget* MainWindow::buildTimelinePanel()
 
     m_tabs = new QTabWidget;
     m_tabs->setDocumentMode(true);
-    m_clipList = new QListWidget;
+    m_clipList = new QListWidget(m_tabs);
+    m_clipList->hide();  // Sources tab removed; keep widget alive for refreshClipList()
     // Also allow copying a source out to the timeline canvas. Same-list drops still move.
     m_clipList->setDragDropMode(QAbstractItemView::DragDrop);
     m_clipList->setDefaultDropAction(Qt::MoveAction);
@@ -690,16 +992,21 @@ QWidget* MainWindow::buildTimelinePanel()
         menu.addAction(L("New Project...", "새 프로젝트..."), this, &MainWindow::newProject);
         menu.exec(m_clipList->viewport()->mapToGlobal(pos));
     });
-    m_tabs->addTab(m_clipList, L("Sources", "소스"));
-
     m_props = new QWidget;
     new QFormLayout(m_props);
-    m_tabs->addTab(m_props, L("Properties", "속성"));
+    auto* propsScroll = new QScrollArea;
+    propsScroll->setWidgetResizable(true);
+    propsScroll->setFrameShape(QFrame::NoFrame);
+    propsScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    propsScroll->setWidget(m_props);
+    m_tabs->addTab(propsScroll, L("Properties", "속성"));
+    m_tabs->tabBar()->hide();  // single tab: no tab bar needed
     v->addWidget(m_tabs, 1);
 
-    auto* footer = new QWidget;
+    auto* footer = new QWidget(m_timelinePanel);
     footer->setObjectName("PanelFooter");
     footer->setAttribute(Qt::WA_StyledBackground);
+    footer->hide();  // Sources list removed; footer not needed
     auto* f = new QHBoxLayout(footer);
     f->setContentsMargins(6, 3, 6, 3);
     f->setSpacing(2);
@@ -748,7 +1055,7 @@ QWidget* MainWindow::buildTimelinePanel()
     f->addWidget(sort);
     f->addStretch(1);
     f->addWidget(remove);
-    v->addWidget(footer);
+    // footer hidden above; not added to layout
     return m_timelinePanel;
 }
 
@@ -762,13 +1069,25 @@ QWidget* MainWindow::buildToolStrip()
     v->setContentsMargins(5, 8, 5, 8);
     v->setSpacing(3);
 
+    // Inset hairline between tool groups; the line stops short of the strip edges.
+    auto divider = [v] {
+        v->addSpacing(5);
+        auto* line = new QWidget;
+        line->setFixedSize(18, 1);
+        line->setAutoFillBackground(true);
+        QPalette p = line->palette();
+        p.setColor(QPalette::Window, Pal::border);
+        line->setPalette(p);
+        v->addWidget(line, 0, Qt::AlignHCenter);
+        v->addSpacing(5);
+    };
+
     const QList<std::tuple<Tool, QString, QString>> tools = {
         { Tool::Select, "cursor", L("Select  V", "선택  V") },
         { Tool::Pencil, "pencil", L("Pencil  P", "펜슬  P") },
         { Tool::Eraser, "eraser", L("Eraser  E", "지우개  E") }, { Tool::Text, "text", L("Text  T", "텍스트  T") },
         { Tool::Arrow, "arrow", L("Arrow  A", "화살표  A") },   { Tool::Line, "line", L("Line  L", "직선  L") },
         { Tool::Rect, "rect", L("Rectangle  R", "사각형  R") },     { Tool::Circle, "ellipse", L("Ellipse  C", "원  C") },
-        { Tool::Track, "target", L("Tracker  M", "트래커  M") },
     };
     for (const auto& [tool, icon, tip] : tools) {
         auto* b = iconButton(icon, tip, 32, 18);
@@ -787,13 +1106,36 @@ QWidget* MainWindow::buildToolStrip()
                     auto* action = menu.addAction(Icons::icon(icon), name, this, [this, style] { setTool(style); });
                     action->setCheckable(true); action->setChecked(m_penStyle == style);
                 }
+                menu.addSeparator();
+                const QPoint at = b->mapToGlobal(QPoint(b->width() + 6, 0));
+                menu.addAction(Icons::icon("settings"), L("Pen Settings...", "펜 설정..."), this, [this, at] { openPenSettings(at); });
                 menu.exec(b->mapToGlobal(pos));
             });
         }
+        if (t == Tool::Eraser) {
+            // Right-click the eraser to switch between whole-object and pixel-level erasing.
+            b->setContextMenuPolicy(Qt::CustomContextMenu);
+            connect(b, &QToolButton::customContextMenuRequested, this, [this, b](QPoint pos) {
+                QMenu menu(this);
+                auto* object = menu.addAction(Icons::icon("eraser"), L("Object", "개체"),
+                                              this, [this] { setEraserMode(EraserMode::Object); });
+                object->setCheckable(true);
+                object->setChecked(m_eraserMode == EraserMode::Object);
+                auto* pixel = menu.addAction(Icons::icon("pencil"), L("Pixel", "픽셀"),
+                                             this, [this] { setEraserMode(EraserMode::Pixel); });
+                pixel->setCheckable(true);
+                pixel->setChecked(m_eraserMode == EraserMode::Pixel);
+                menu.addSeparator();
+                menu.addAction(L("Right-click: switch eraser mode", "우클릭: 지우개 모드 전환"));
+                menu.exec(b->mapToGlobal(pos));
+            });
+            b->setToolTip(L("Eraser  E · right-click: object / pixel", "지우개  E · 우클릭: 개체/픽셀"));
+        }
         m_toolButtons[tool] = b;
         v->addWidget(b);
+        if (t == Tool::Select) divider();
     }
-    v->addSpacing(6);
+    divider();
 
     m_swatch = new QToolButton;
     m_swatch->setObjectName("Swatch");
@@ -835,6 +1177,7 @@ QWidget* MainWindow::buildToolStrip()
         if (applyToSelection([v](Annotation& a) { a.opacity = v; })) return;
         m_brushOpacity = v;
         m_view->setBrush(m_color, m_brushSize, m_brushOpacity);
+        if (m_viewport3d && m_viewport3d->canvas()) m_viewport3d->canvas()->setBrush(m_color, m_brushSize, m_brushOpacity);
         QSettings().setValue("brushOpacity", v);
     });
     connect(m_strokePanel, &StrokePanel::textSizeChanged, this, [this](double v) {
@@ -859,19 +1202,16 @@ QWidget* MainWindow::buildToolStrip()
     });
     m_onionBtn->setToolTip(L("Onion Skin  Shift+O · right-click: settings", "어니언 스킨  Shift+O · 우클릭: 설정"));
     v->addWidget(m_onionBtn);
-    v->addSpacing(6);
+    divider();
 
     auto* undoBtn = iconButton("undo", L("Undo  Ctrl+Z", "실행 취소  Ctrl+Z"), 32, 18);
     auto* redoBtn = iconButton("redo", L("Redo  Ctrl+Shift+Z", "다시 실행  Ctrl+Shift+Z"), 32, 18);
-    auto* clearBtn = iconButton("clear", L("Clear Frame  Shift+Del", "현재 프레임 비우기  Shift+Del"), 32, 18);
     auto* trashBtn = iconButton("trash", L("Clear Clip Annotations", "클립 주석 모두 삭제"), 32, 18);
     connect(undoBtn, &QToolButton::clicked, this, &MainWindow::undo);
     connect(redoBtn, &QToolButton::clicked, this, &MainWindow::redo);
-    connect(clearBtn, &QToolButton::clicked, this, &MainWindow::clearCurrentFrame);
     connect(trashBtn, &QToolButton::clicked, this, &MainWindow::clearAllInClip);
     v->addWidget(undoBtn);
     v->addWidget(redoBtn);
-    v->addWidget(clearBtn);
     v->addWidget(trashBtn);
     v->addStretch(1);
     return m_toolStrip;
@@ -882,9 +1222,9 @@ QWidget* MainWindow::buildBottomBar()
     auto* bar = new QWidget;
     bar->setObjectName("BottomBar");
     bar->setAttribute(Qt::WA_StyledBackground);
-    bar->setFixedHeight(46);
+    bar->setFixedHeight(Ui::bottomBarHeight);
     auto* h = new QHBoxLayout(bar);
-    h->setContentsMargins(8, 0, 10, 0);
+    h->setContentsMargins(Ui::space2, 0, Ui::space3, 0);
     h->setSpacing(2);
 
     // left: panel toggles + compare
@@ -895,7 +1235,8 @@ QWidget* MainWindow::buildBottomBar()
         m_timelinePanel->setVisible(show);
         m_projectPanel->parentWidget()->setVisible(show);
     });
-    auto* strip = iconButton("toolbar", L("Annotation Toolbar", "주석 도구 막대"), 30, 18);
+    auto* toolbarBtn = iconButton("toolbar", L("Annotation Toolbar", "주석 도구 막대"), 30, 18);
+    auto* strip = toolbarBtn;
     connect(strip, &QToolButton::clicked, this, [this] { m_toolStrip->setVisible(!m_toolStrip->isVisible()); });
     m_compareBtn = iconButton("compare", L("Compare A / B  (click: on / off · arrow: layout)", "A / B 비교  (클릭: 켜기 / 끄기 · 화살표: 보기 방식)"), 42, 18);
     m_compareBtn->setCheckable(true);
@@ -911,6 +1252,7 @@ QWidget* MainWindow::buildBottomBar()
         { CompareMode::TopBottom, "stack", L("Top / Bottom", "위아래") },
         { CompareMode::Wipe, "wipe", L("Wipe", "와이프") },
         { CompareMode::Blend, "blend", L("Overlay (50%)", "겹쳐 보기 (50%)") },
+        { CompareMode::Grid, "layout", L("4-Up Grid", "4분할") },
     };
     for (const auto& [mode, icon, label] : modes) {
         const CompareMode m = mode;
@@ -926,6 +1268,7 @@ QWidget* MainWindow::buildBottomBar()
     m_readout = new QLabel;
     m_readout->setObjectName("Readout");
     m_readout->setMinimumWidth(210);
+    m_readout->setToolTip(L("Timecode · current frame / total frames", "타임코드 · 현재 프레임 / 전체 프레임"));
     h->addWidget(m_readout);
     h->addStretch(1);
 
@@ -937,12 +1280,12 @@ QWidget* MainWindow::buildBottomBar()
         return b;
     };
     add("start", L("First Frame  Home", "처음  Home"), [this] { stopPlayback(); goToFrame(playRange().first); });
-    add("prev-mark", L("Previous Bookmark  Ctrl+←", "이전 북마크  Ctrl+←"), [this] { jumpBookmark(-1); });
+    QToolButton* prevMark = add("prev-mark", L("Previous Bookmark  Ctrl+←", "이전 북마크  Ctrl+←"), [this] { jumpBookmark(-1); });
     add("step-back", L("Previous Frame  ←", "이전 프레임  ←"), [this] { step(-1); });
     m_playBtn = add("play", L("Play / Pause  Space · Ctrl: bookmarked frames only", "재생 / 정지  Space · Ctrl: 북마크 단계 재생"), [this] { togglePlay(QApplication::keyboardModifiers() & Qt::ControlModifier); }, 36, 22);
     m_playBtn->setObjectName("PlayButton");
     add("step-fwd", L("Next Frame  →", "다음 프레임  →"), [this] { step(1); });
-    add("next-mark", L("Next Bookmark  Ctrl+→", "다음 북마크  Ctrl+→"), [this] { jumpBookmark(1); });
+    QToolButton* nextMark = add("next-mark", L("Next Bookmark  Ctrl+→", "다음 북마크  Ctrl+→"), [this] { jumpBookmark(1); });
     add("end", L("Last Frame  End", "끝  End"), [this] { stopPlayback(); goToFrame(playRange().second); });
     h->addSpacing(6);
     m_loopBtn = add("loop", L("Loop In/Out  Ctrl+L", "In/Out 반복  Ctrl+L"), [this] { toggleLoop(); });
@@ -951,6 +1294,7 @@ QWidget* MainWindow::buildBottomBar()
 
     // right: zoom
     m_zoomBtn = new QToolButton;
+    m_zoomBtn->setObjectName(QStringLiteral("ZoomButton"));
     m_zoomBtn->setText("100%");
     m_zoomBtn->setToolTip(L("Zoom", "확대 비율"));
     m_zoomBtn->setFocusPolicy(Qt::NoFocus);
@@ -968,10 +1312,26 @@ QWidget* MainWindow::buildBottomBar()
     m_viewModeBtn = iconButton("eye", L("View Mode", "보기 모드"), 30, 18);
     m_viewModeBtn->setCheckable(true);
     connect(m_viewModeBtn, &QToolButton::clicked, this, [this](bool on) { setViewerOnly(on); });
-    m_topmostBtn = iconButton("pin", L("Keep on Top", "항상 위에 표시"), 30, 18);
-    m_topmostBtn->setCheckable(true);
-    m_topmostBtn->setChecked(m_alwaysOnTop);
-    connect(m_topmostBtn, &QToolButton::toggled, this, &MainWindow::setAlwaysOnTop);
+    // Keep on Top is a desktop window feature; Android has no such state, so the button is skipped.
+    if (!Platform::isAndroid()) {
+        m_topmostBtn = iconButton("pin", L("Keep on Top", "항상 위에 표시"), 30, 18);
+        m_topmostBtn->setCheckable(true);
+        m_topmostBtn->setChecked(m_alwaysOnTop);
+        connect(m_topmostBtn, &QToolButton::toggled, this, &MainWindow::setAlwaysOnTop);
+    }
+    // Playback resolution, immediately left of the volume control. Compact text button with an
+    // instant popup, matching the zoom dropdown. Choices are populated from the source dimensions.
+    m_resBtn = new QToolButton;
+    m_resBtn->setObjectName(QStringLiteral("ResolutionButton"));
+    m_resBtn->setText(QStringLiteral("Unknown"));
+    m_resBtn->setToolTip(L("Playback resolution", "재생 해상도"));
+    m_resBtn->setFocusPolicy(Qt::NoFocus);
+    m_resBtn->setPopupMode(QToolButton::InstantPopup);
+    m_resBtn->setMinimumWidth(58);
+    m_resMenu = new QMenu(m_resBtn);
+    m_resBtn->setMenu(m_resMenu);
+    updateResolutionMenu({});
+
     // volume (Keyframe Pro puts it next to the zoom readout)
     m_muteBtn = iconButton("volume", L("Mute", "소리 끄기"), 30, 18);
     m_muteBtn->setCheckable(true);
@@ -982,15 +1342,71 @@ QWidget* MainWindow::buildBottomBar()
     m_volumeSlider->setFocusPolicy(Qt::NoFocus);
     m_volumeSlider->setToolTip(L("Volume", "볼륨"));
     connect(m_volumeSlider, &QSlider::valueChanged, this, [this](int v) { setVolume(v / 100.0); });
+    h->addWidget(m_resBtn);
     h->addWidget(m_muteBtn);
     h->addWidget(m_volumeSlider);
     h->addSpacing(14);
-    h->addWidget(iconButton("zoom", QString(), 24, 15));
+    auto* zoomIcon = iconButton("zoom", QString(), 24, 15);
+    h->addWidget(zoomIcon);
     h->addWidget(m_zoomBtn);
     h->addWidget(m_viewModeBtn);
-    h->addWidget(m_topmostBtn);
+    if (m_topmostBtn) h->addWidget(m_topmostBtn);
     h->addWidget(m_fullscreenBtn);
+    // Narrow windows (a portrait clip, view mode): these give way first-to-last so the bar never
+    // holds the window wide; play / step / first / last, view mode and full screen always stay.
+    m_transportCollapse = { m_volumeSlider, m_resBtn, zoomIcon, m_topmostBtn, m_readout, prevMark, nextMark,
+                            m_zoomBtn, m_muteBtn, m_loopBtn, toolbarBtn, m_compareBtn };
+    m_transportCollapse.removeAll(nullptr);
+    bar->installEventFilter(this);
     return bar;
+}
+
+void MainWindow::updateResolutionMenu(const QSize& sourceSize)
+{
+    if (!m_resBtn || !m_resMenu) return;
+    // A selection that the new source cannot support falls back to the original size.
+    m_playbackHeight = PlaybackResolution::clampSelection(m_playbackHeight, sourceSize.height());
+    m_resMenu->clear();
+    auto add = [&](int height, const QString& label) {
+        QAction* a = m_resMenu->addAction(label);
+        a->setCheckable(true);
+        a->setChecked(m_playbackHeight == height);
+        a->setData(height);
+        connect(a, &QAction::triggered, this, [this, height] { setPlaybackResolution(height); });
+    };
+    add(0, L("Original / Source", "원본 / 소스"));
+    if (!sourceSize.isEmpty()) {
+        // Only genuine downsample steps are meaningful: no upscaling is offered.
+        for (int h : PlaybackResolution::available(sourceSize.height())) add(h, QStringLiteral("%1p").arg(h));
+    }
+    m_sourceResolutionLabel = PlaybackResolution::sourceLabel(sourceSize);
+    m_resBtn->setText(m_playbackHeight ? PlaybackResolution::stepLabel(m_playbackHeight) : m_sourceResolutionLabel);
+    const QString tip = sourceSize.isEmpty()
+        ? L("Playback resolution", "재생 해상도")
+        : L("Playback resolution (source %1x%2)", "재생 해상도 (원본 %1x%2)").arg(sourceSize.width()).arg(sourceSize.height());
+    m_resBtn->setToolTip(tip);
+    // A source switch can reset the selection; keep the renderer in sync with the control.
+    if (m_view) m_view->setPlaybackResolution(m_playbackHeight);
+}
+
+void MainWindow::setPlaybackResolution(int height)
+{
+    m_playbackHeight = std::max(0, height);
+    if (m_view) m_view->setPlaybackResolution(m_playbackHeight);
+    if (!m_resMenu) return;
+    for (QAction* a : m_resMenu->actions())
+        a->setChecked(a->data().toInt() == m_playbackHeight);
+    if (m_resBtn)
+        m_resBtn->setText(m_playbackHeight ? PlaybackResolution::stepLabel(m_playbackHeight) : m_sourceResolutionLabel);
+}
+
+QSize MainWindow::currentSourceMediaSize()
+{
+    const Loc loc = locate(m_current);
+    if (!loc || !loc.server) return {};
+    const MediaInfo& info = loc.server->info();
+    if (info.width <= 0 || info.height <= 0) return {};
+    return QSize(info.width, info.height);
 }
 
 QAction* MainWindow::addCommand(QMenu* menu, const QString& text, const QKeySequence& key, std::function<void()> slot)
@@ -1056,29 +1472,32 @@ void MainWindow::buildMenus()
     });
     add(edit, L("Copy", "복사"), QKeySequence::Copy, [this] { copySelection(); });
     add(edit, L("Paste", "붙여넣기"), QKeySequence::Paste, [this] { pasteClipboard(); });
+    add(edit, L("Import Image...", "이미지 가져오기..."), QKeySequence(), [this] { importImage(); });
     add(edit, L("Join to Selected Track", "선택한 트래킹 마커에 결합"), QKeySequence(Qt::CTRL | Qt::Key_J), [this] { joinSelectionToTrack(); });
     add(edit, L("Detach from Track", "트래킹 결합 해제"), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_J), [this] { joinSelectionToTrack(true); });
     add(edit, L("Delete", "삭제"), QKeySequence(Qt::Key_Delete), [this] { deleteContextual(); });
+    add(edit, L("Clear Frame", "현재 프레임 비우기"), QKeySequence(), [this] { clearCurrentFrame(); });
     add(nullptr, QString(), QKeySequence(Qt::Key_Backspace), [this] { deleteContextual(); });
     add(nullptr, QString(), QKeySequence(Qt::Key_Escape), [this] {
         if (m_trackJob) {
             m_trackJob->cancel = true;
             return;
         }
+        // Escape cancels a freshly inserted, still-unconfirmed image.
+        if (cancelImageInsert()) return;
         m_view->clearSelection();
         if (!m_selectedTrackId.isEmpty()) {
             m_selectedTrackId.clear();
             refreshAnnotations();
         }
     });
+    add(nullptr, QString(), QKeySequence(Qt::Key_Return), [this] { confirmImageInsert(); });
+    add(nullptr, QString(), QKeySequence(Qt::Key_Enter), [this] { confirmImageInsert(); });
     edit->addSeparator();
-    add(edit, L("Split Clips at Playhead", "재생 위치에서 클립 자르기"), QKeySequence(Qt::CTRL | Qt::Key_B), [this] { splitAtPlayhead(); });
-    add(edit, L("Add / Edit Frame Note...", "프레임 메모 추가 / 편집..."), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_N), [this] {
-        m_notesDock->show();
-        m_notesDock->raise();
-        syncNoteEditor();
-        m_noteEdit->setFocus();
-    });
+    m_splitAction = add(edit, L("Split Clips at Playhead", "재생 위치에서 클립 자르기"), QKeySequence(Qt::CTRL | Qt::Key_B), [this] { splitAtPlayhead(); });
+    m_splitAction->setIcon(Icons::icon("split"));
+    add(edit, L("Add / Edit Frame Note...", "프레임 메모 추가 / 편집..."), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_N), [this] { writeCurrentFrameNote(false); });
+    add(edit, L("View Frame Note", "프레임 메모 보기"), QKeySequence(), [this] { viewCurrentFrameNote(); });
     edit->addSeparator();
     add(edit, L("Clear Frame", "현재 프레임 비우기"), QKeySequence(Qt::SHIFT | Qt::Key_Delete), [this] {
         if (timelineHasFocus()) m_editor->deleteSelection(!m_editor->ripple());
@@ -1104,11 +1523,17 @@ void MainWindow::buildMenus()
     };
     for (const auto& [tool, name, key] : list) {
         const Tool t = tool;
-        add(tools, name, QKeySequence(key), [this, t] { setTool(t); });
+        QAction* act = add(tools, name, QKeySequence(key), [this, t] { setTool(t); });
+        if (t == Tool::Track) m_trackerToolAction = act;
     }
 
+    QAction* pluginsAction = add(edit, L("Plugins...", "플러그인..."), QKeySequence(), [this] { showPluginManager(); });
+    pluginsAction->setObjectName(QStringLiteral("command/Plugins"));
+
     QMenu* play = menuBar()->addMenu(L("Playback", "재생"));
-    add(play, L("Play / Pause", "재생 / 정지"), QKeySequence(Qt::Key_Space), [this] { togglePlay(); });
+    add(play, L("Play / Pause", "재생 / 정지"), QKeySequence(Qt::Key_Space), [this] {
+        togglePlay();
+    });
     add(play, L("Stepped Playback (Bookmarks Only)", "단계 재생 (북마크만)"), QKeySequence(Qt::CTRL | Qt::Key_Space), [this] { togglePlay(true); });
     QMenu* onNs = play->addMenu(Icons::icon("steps"), L("Play on 2s / 3s / 4s", "2s / 3s / 4s로 재생"));
     add(onNs, L("Play on 2s", "2프레임씩 (2s)"), QKeySequence(Qt::ALT | Qt::Key_2), [this] { playOnNs(2); });
@@ -1157,7 +1582,8 @@ void MainWindow::buildMenus()
         QSettings s;
         m_scrubAudio = s.value("audio/scrub", true).toBool();
         const QString ca = s.value("audio/compare", "auto").toString();
-        m_compareAudio = ca == "a" ? CompareAudio::A : ca == "b" ? CompareAudio::B : CompareAudio::Auto;
+        m_compareAudio = ca == "a" ? CompareAudio::A : ca == "b" ? CompareAudio::B
+                        : ca == "both" ? CompareAudio::Both : CompareAudio::Auto;
     }
     QAction* mute = add(audio, L("Mute", "소리 끄기"), QKeySequence(Qt::CTRL | Qt::Key_M), [this] { setMuted(!m_muted); });
     connect(audio, &QMenu::aboutToShow, mute, [this, mute] { mute->setText(m_muted ? L("Unmute", "소리 켜기") : L("Mute", "소리 끄기")); });
@@ -1183,7 +1609,8 @@ void MainWindow::buildMenus()
     QMenu* cmpAudio = audio->addMenu(L("Compare Audio", "비교 오디오"));
     auto* cmpAudioGroup = new QActionGroup(cmpAudio);
     const std::pair<CompareAudio, QString> cmpAudioModes[] = {
-        { CompareAudio::Auto, L("Auto", "자동") }, { CompareAudio::A, QStringLiteral("A") }, { CompareAudio::B, QStringLiteral("B") } };
+        { CompareAudio::Auto, L("Auto", "자동") }, { CompareAudio::A, QStringLiteral("A") },
+        { CompareAudio::B, QStringLiteral("B") }, { CompareAudio::Both, L("Both", "둘 다") } };
     for (const auto& [mode, label] : cmpAudioModes) {
         QAction* act = cmpAudio->addAction(label);
         act->setCheckable(true);
@@ -1191,7 +1618,8 @@ void MainWindow::buildMenus()
         cmpAudioGroup->addAction(act);
         connect(act, &QAction::triggered, this, [this, mode = mode] {
             m_compareAudio = mode;
-            QSettings().setValue("audio/compare", mode == CompareAudio::A ? "a" : mode == CompareAudio::B ? "b" : "auto");
+            QSettings().setValue("audio/compare", mode == CompareAudio::A ? "a" : mode == CompareAudio::B ? "b"
+                                                        : mode == CompareAudio::Both ? "both" : "auto");
             if (m_playing) syncAudio(true);
             refreshWaveform();
         });
@@ -1202,7 +1630,10 @@ void MainWindow::buildMenus()
     }
 
     QMenu* video = menuBar()->addMenu(L("Video", "비디오"));
-    add(video, L("Fit to View", "화면에 맞추기"), QKeySequence(Qt::Key_F), [this] { m_view->fitToView(); });
+    add(video, L("Fit to View", "화면에 맞추기"), QKeySequence(Qt::Key_F), [this] {
+        if (isViewport3dActive() && m_viewport3d && m_viewport3d->canvas()) m_viewport3d->canvas()->frameSelection();
+        else m_view->fitToView();
+    });
     add(video, L("Actual Size", "실제 크기"), QKeySequence(Qt::CTRL | Qt::Key_1), [this] { m_view->setZoom(1.0); });
     video->addSeparator();
     QMenu* channels = video->addMenu(L("Color Channels", "색상 채널"));
@@ -1227,7 +1658,13 @@ void MainWindow::buildMenus()
     showNotes->setCheckable(true);
     showNotes->setChecked(true);
     connect(showNotes, &QAction::toggled, m_view, &Viewport::setShowAnnotations);
-    add(video, L("Onion Skin", "어니언 스킨"), QKeySequence(Qt::SHIFT | Qt::Key_O), [this] { setOnion(!m_onion); });
+    if (m_viewport3d && m_viewport3d->canvas())
+        connect(showNotes, &QAction::toggled, m_viewport3d->canvas(), &Viewport3DCanvas::setShowAnnotations);
+    // Checkable so the menu shows a check mark while onion skin is on; setOnion() keeps it in sync
+    // with the toolbar button, Shift+O, the viewer menu, settings and MCP.
+    m_onionAction = add(video, L("Onion Skin", "어니언 스킨"), QKeySequence(Qt::SHIFT | Qt::Key_O), [this] { setOnion(!m_onion); });
+    m_onionAction->setCheckable(true);
+    m_onionAction->setChecked(m_onion);
     video->addAction(L("Onion Skin Settings...", "어니언 스킨 설정..."), this, [this] {
         m_onionMenu->exec(m_onionBtn->isVisible() ? m_onionBtn->mapToGlobal(QPoint(m_onionBtn->width() + 4, 0))
                                                   : m_view->mapToGlobal(QPoint(40, 40)));
@@ -1254,6 +1691,7 @@ void MainWindow::buildMenus()
     add(cmp, L("Side by Side", "좌우"), QKeySequence(Qt::SHIFT | Qt::Key_2), [this] { setCompareMode(CompareMode::SideBySide); });
     add(cmp, L("Top / Bottom", "위아래"), QKeySequence(Qt::SHIFT | Qt::Key_3), [this] { setCompareMode(CompareMode::TopBottom); });
     add(cmp, L("Blend", "겹쳐 보기"), QKeySequence(Qt::SHIFT | Qt::Key_4), [this] { setCompareMode(CompareMode::Blend); });
+    add(cmp, L("4-Up Grid", "4분할"), QKeySequence(Qt::SHIFT | Qt::Key_5), [this] { setCompareMode(CompareMode::Grid); });
     cmp->addSeparator();
     add(cmp, L("Swap A / B", "A / B 바꾸기"), QKeySequence(Qt::Key_Tab), [this] { swapCompare(); });
     QAction* annotateB = add(cmp, L("Annotate B", "B에 주석"), QKeySequence(Qt::SHIFT | Qt::Key_Tab), [this] {
@@ -1280,6 +1718,12 @@ void MainWindow::buildMenus()
     add(cmp, L("B Offset -1 Frame", "B 오프셋 -1 프레임"), QKeySequence(Qt::ALT | Qt::Key_BracketLeft), [this] { setCompareOffset(m_compareOffset - 1); });
     cmp->addAction(L("Reset B Offset", "B 오프셋 초기화"), this, [this] { setCompareOffset(0); });
 
+    // 1.2.9 stage 4: fx (adjustments and layer styles) has its own menu, right of Video.
+    QMenu* fxTop = menuBar()->addMenu(QStringLiteral("fx"));
+    fxTop->setObjectName("FxMenu");
+    buildFxTopMenu(fxTop);  // never empty (some platforms skip aboutToShow on empty menus)
+    connect(fxTop, &QMenu::aboutToShow, this, [this, fxTop] { buildFxTopMenu(fxTop); });
+    buildGridMenu();
     buildFilterMenu();
     QMenu* marks = menuBar()->addMenu(L("Bookmarks", "북마크"));
     add(marks, L("Toggle Bookmark", "북마크 추가 / 삭제"), QKeySequence(Qt::Key_K), [this] { toggleBookmark(); });
@@ -1316,6 +1760,8 @@ void MainWindow::buildMenus()
     });
 
     QMenu* trackMenu = menuBar()->addMenu(L("Tracking", "트래킹"));
+    trackMenu->setObjectName(QStringLiteral("TrackingMenu"));
+    m_trackMenu = trackMenu;
     buildTrackingManager();
     trackMenu->addAction(m_trackingManager->toggleViewAction());
     trackMenu->addSeparator();
@@ -1388,100 +1834,19 @@ void MainWindow::buildMenus()
     });
     trackMenu->addAction(m_showTracksAction);
 
-    QMenu* settings = edit->addMenu(Icons::icon("settings"), L("Settings", "설정"));
-    add(settings, L("HotKey Manager...", "단축키 관리자..."), QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_K), [this] {
-        HotkeyManager manager(m_hotkeys, this); manager.exec();
-    });
-    QAction* drawingMode = settings->addAction(L("Drawing Mode (one-frame exposure)", "드로잉 모드 (한 프레임 노출)"));
-    drawingMode->setCheckable(true);
-    drawingMode->setChecked(m_drawingMode);
-    drawingMode->setToolTip(L("When enabled, annotations appear only on frames where they were drawn.",
-                              "켜면 주석은 실제로 그린 프레임에서만 표시됩니다."));
-    connect(drawingMode, &QAction::toggled, this, [this](bool on) {
-        m_drawingMode = on;
-        QSettings().setValue("drawing/mode", on);
-        refreshAnnotations();
-        refreshMarks();
-    });
+    QAction* settings = add(edit, L("Settings...", "설정..."), QKeySequence(Qt::CTRL | Qt::Key_Comma), [this] { showSettingsDialog(); });
+    settings->setIcon(Icons::icon("settings"));
+
     QMenu* toolsMenu = menuBar()->addMenu(L("Tools", "도구"));
     add(toolsMenu, L("Console", "콘솔"), QKeySequence(Qt::CTRL | Qt::Key_QuoteLeft), [this] {
         m_console->setVisible(!m_console->isVisible());
     });
-    auto* endless = add(settings, L("Endless Scrubbing", "무한 스크러빙"), QKeySequence(), [this] {
-        m_endlessScrubbing = !m_endlessScrubbing;
-        m_view->setEndlessScrubbing(m_endlessScrubbing);
-        m_timeline->setEndlessScrubbing(m_endlessScrubbing);
-        QSettings().setValue("endlessScrubbing", m_endlessScrubbing);
-    });
-    endless->setCheckable(true); endless->setChecked(m_endlessScrubbing);
-    QMenu* langMenu = settings->addMenu(L("Language / 언어", "언어 / Language"));
-    auto* langGroup = new QActionGroup(langMenu);
-    for (const auto& [code, label] : { std::pair{ "en", "English" }, std::pair{ "ko", "한국어" } }) {
-        QAction* a = langMenu->addAction(QString::fromUtf8(label));
-        a->setCheckable(true);
-        a->setChecked((Lang::current() == Lang::Korean) == (QByteArray(code) == "ko"));
-        langGroup->addAction(a);
-        const QString c = QString::fromLatin1(code);
-        connect(a, &QAction::triggered, this, [this, c] {
-            const bool korean = c == "ko";
-            if (korean == (Lang::current() == Lang::Korean)) return;
-            QSettings().setValue("ui/language", c);
-            // Every label is built once with the language that was active at startup, so restart.
-            if (QMessageBox::question(this, korean ? QStringLiteral("언어") : QStringLiteral("Language"),
-                                      korean ? QStringLiteral("다시 시작하면 한국어로 바뀝니다. 지금 다시 시작할까요?")
-                                             : QStringLiteral("CHARONOS will switch to English after a restart. Restart now?"))
-                != QMessageBox::Yes)
-                return;
-            if (!maybeSave()) return;
-            setDirty(false);
-            if (Platform::isAndroid()) {  // an app can't relaunch itself here: close, the next start uses the new language
-                close();
-                return;
-            }
-            QStringList args;
-            if (!m_projectPath.isEmpty()) args << m_projectPath;
-            QProcess::startDetached(QApplication::applicationFilePath(), args);
-            close();
-        });
-    }
-    if (Platform::isAndroid()) {
-        QAction* penOnly = settings->addAction(L("Draw with Pen Only (fingers pan / zoom)", "펜으로만 그리기 (손가락은 이동 / 확대)"));
-        penOnly->setCheckable(true);
-        penOnly->setChecked(QSettings().value("touch/penOnly", true).toBool());
-        connect(penOnly, &QAction::toggled, this, [this](bool on) {
-            m_view->setPenOnlyDrawing(on);
-            QSettings().setValue("touch/penOnly", on);
-        });
-    }
-    settings->addSeparator();
-    m_hwAction = settings->addAction(L("Hardware Decoding (NVDEC)", "하드웨어 디코딩 (NVDEC)"));
-    m_hwAction->setVisible(!Platform::isAndroid());
-    m_hwAction->setCheckable(true);
-    m_hwAction->setChecked(VideoDecoder::hardwareDecodingEnabled());
-    m_hwAction->setToolTip(L("Decode H.264 / HEVC / AV1 / VP9 on an NVIDIA GPU; other files and GPUs use the CPU automatically.",
-                             "NVIDIA GPU에서 H.264 / HEVC / AV1 / VP9을 디코딩합니다. 그 외 파일과 GPU는 자동으로 CPU를 사용합니다."));
-    connect(m_hwAction, &QAction::toggled, this, [this](bool on) {
-        VideoDecoder::setHardwareDecodingEnabled(on);
-        QSettings().setValue("decode/hardware", on);
-        if (!m_project.sources.isEmpty() &&
-            QMessageBox::question(this, L("Hardware Decoding", "하드웨어 디코딩"),
-                                  L("Reopen the project's media now with the new setting?", "현재 프로젝트의 미디어를 새 설정으로 다시 열까요?")) == QMessageBox::Yes)
-            reloadMedia();
-    });
 #ifndef CHARONOS_LITE
-    QMenu* ai = toolsMenu->addMenu(Icons::icon("ai"), L("AI Assistant (MCP)", "AI 어시스턴트 (MCP)"));
-    m_mcpAction = settings->addAction(L("Allow AI Assistants to Connect", "AI 어시스턴트 연결 허용"));
-    m_mcpAction->setCheckable(true);
-    connect(m_mcpAction, &QAction::toggled, this, [this](bool on) {
-        QSettings().setValue("ai/mcpEnabled", on);
-        if (!m_mcp) return;
-        if (on) m_mcp->start(); else m_mcp->stop();
-        m_mcpAction->setChecked(m_mcp->isListening());
-        showToast(m_mcp->isListening() ? L("MCP server on", "MCP 서버 켜짐") : L("MCP server off", "MCP 서버 꺼짐"));
-    });
-    ai->addAction(L("Copy Claude Code Setup Command", "Claude Code 연결 명령 복사"), this, [this] {
-        QApplication::clipboard()->setText(McpServer::claudeCodeCommand());
-        showToast(L("Copied · paste it in a terminal", "복사됨 · 터미널에 붙여 넣으세요"));
+    QMenu* ai = toolsMenu->addMenu(Icons::icon("ai"), L("AI Assistant (CHARONOS MCP)", "AI 어시스턴트 (CHARONOS MCP)"));
+    ai->addAction(L("Copy MCP Setup Command (Any Agent)", "MCP 설정 명령 복사 (모든 에이전트)"), this, [this] {
+        QApplication::clipboard()->setText(McpServer::setupCommand());
+        showToast(L("Copied · use it as the stdio server command in any MCP client",
+                    "복사됨 · 모든 MCP 클라이언트의 stdio 서버 명령으로 사용하세요"));
     });
     ai->addAction(L("Copy MCP Config (JSON)", "MCP 설정 복사 (JSON)"), this, [this] {
         QApplication::clipboard()->setText(McpServer::configJson());
@@ -1489,50 +1854,46 @@ void MainWindow::buildMenus()
     });
     ai->addAction(L("About AI Integration...", "AI 연동 안내..."), this, [this] {
         QMessageBox box(this);
-        box.setWindowTitle(L("AI Assistant (MCP)", "AI 어시스턴트 (MCP)"));
+        box.setWindowTitle(L("AI Assistant (CHARONOS MCP)", "AI 어시스턴트 (CHARONOS MCP)"));
         box.setTextFormat(Qt::RichText);
         box.setText(McpServer::aboutHtml(m_mcp && m_mcp->isListening()));
         box.exec();
     });
 #endif
     toolsMenu->addSeparator();
-    settings->addAction(L("Cache Memory...", "캐시 메모리..."), this, [this] { changeCacheBudget(); });
-    QAction* autoUpdate = settings->addAction(L("Check for Updates at Startup", "시작할 때 업데이트 확인"));
-    autoUpdate->setCheckable(true);
-    autoUpdate->setChecked(QSettings().value("update/autoCheck", true).toBool());
-    connect(autoUpdate, &QAction::toggled, this, [](bool on) { QSettings().setValue("update/autoCheck", on); });
-    settings->addSeparator();
-    settings->addAction(L("Factory Reset...", "공장 초기화..."), this, [this] {
-        const QString title = L("Factory Reset", "공장 초기화");
-        const QString message = L("This clears CHARONOS preferences and restores first-run setup. Project files are not deleted. Continue?",
-                                  "CHARONOS 환경설정을 지우고 최초 설정 상태로 되돌립니다. 프로젝트 파일은 삭제되지 않습니다. 계속할까요?");
-        if (QMessageBox::warning(this, title, message, QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Yes) return;
-        if (!maybeSave()) return;
-        if (Platform::isAndroid()) {
-            QSettings().clear();
-            QSettings().sync();
-            setDirty(false);
-            QApplication::quit();
-            return;
-        }
-        QStringList args;
-        if (!m_projectPath.isEmpty()) args << m_projectPath;
-        QSettings().clear();
-        QSettings().sync();
-        setDirty(false);
-        if (!QProcess::startDetached(QApplication::applicationFilePath(), args)) {
-            QMessageBox::warning(this, title, L("Settings were reset, but CHARONOS could not restart. Please start it again manually.",
-                                               "설정을 초기화했지만 CHARONOS를 다시 시작하지 못했습니다. 직접 다시 실행하세요."));
-            return;
-        }
-        QApplication::quit();
-    });
     toolsMenu->addAction(L("Clear Cache", "캐시 비우기"), this, [this] {
         m_media.clearCache();
         m_shownKey.clear();
         goToFrame(m_current);
         showToast(L("Cache cleared", "캐시를 비웠습니다"));
     });
+
+    if (!Platform::isAndroid()) {
+        m_mayaMenu = menuBar()->addMenu(L("Maya", "Maya"));
+        m_mayaMenu->setObjectName(QStringLiteral("Menu/Maya"));
+
+        m_mayaReceiveAction = m_mayaMenu->addAction(L("Maya Playblast Receive (127.0.0.1:47285)",
+                                                      "Maya Playblast 수신 (127.0.0.1:47285)"));
+        m_mayaReceiveAction->setObjectName(QStringLiteral("Maya/PlayblastReceive"));
+        m_mayaReceiveAction->setCheckable(true);
+        m_mayaReceiveAction->setChecked(isMayaReceiveEnabled());
+        connect(m_mayaReceiveAction, &QAction::triggered, this, [this](bool on) {
+            setMayaReceiveEnabled(on, true);
+        });
+        // The Maya side ships next to CHARONOS (tools/maya): a plug-in for Maya's Plug-in Manager
+        // that adds CHARONOS > Send to CHARONOS (USD) (one click: export, then open it in the 3D view).
+        m_mayaMenu->addAction(L("Open Maya Plug-in Folder", "Maya 플러그인 폴더 열기"), this, [] {
+            QDesktopServices::openUrl(QUrl::fromLocalFile(mayaToolsDir()));
+        })->setObjectName(QStringLiteral("Maya/OpenPluginFolder"));
+        m_mayaMenu->addAction(L("Copy Maya Plug-in Setup Script", "Maya 플러그인 설치 스크립트 복사"), this, [this] {
+            QApplication::clipboard()->setText(mayaSetupSnippet());
+            showToast(L("Copied · paste it into Maya's Script Editor (Python tab) and run it once",
+                        "복사됨 · Maya Script Editor(Python 탭)에 붙여 넣고 한 번 실행하세요"), 4000);
+        })->setObjectName(QStringLiteral("Maya/CopySetupScript"));
+
+        // Hidden until the official Maya plugin (org.charonos.maya) is enabled in Edit -> Plugins.
+        m_mayaMenu->menuAction()->setVisible(false);
+    }
 
     buildWindowMenu();
 
@@ -1541,7 +1902,11 @@ void MainWindow::buildMenus()
     help->addAction(Icons::icon("help"), L("User Guide (English)", "사용 설명서 (영문)"), this, [this] { openUserGuide(); });
     help->addSeparator();
     help->addAction(L("Check for Updates...", "업데이트 확인..."), this, [this] { m_updates->check(true); })->setObjectName("CheckForUpdates");
-    help->addAction(L("Releases on GitHub", "GitHub 릴리스"), this, [] { Platform::openExternal(Edition::releasesPage()); });
+    QAction* downloadCharonos = help->addAction(L("Download CHARONOS", "CHARONOS 다운로드"), this, [] {
+        Platform::openExternal(Edition::downloadPage());
+    });
+    downloadCharonos->setObjectName(QStringLiteral("DownloadCharonos"));
+    downloadCharonos->setData(Edition::downloadPage());
     for (QAction* a : menuBar()->actions())
         if (a->menu()) m_topMenus << a->menu();
     help->addSeparator();
@@ -1549,7 +1914,7 @@ void MainWindow::buildMenus()
         const bool nvdec = VideoDecoder::hardwareAvailable();
         QString ai = Edition::lite ? QStringLiteral("Lite edition (no timeline editor / motion graph / AI)") : QString();
 #ifndef CHARONOS_LITE
-        ai = QStringLiteral("AI: MCP server %1").arg(m_mcp && m_mcp->isListening() ? QStringLiteral("on") : QStringLiteral("off"));
+        ai = QStringLiteral("AI: CHARONOS MCP server %1").arg(m_mcp && m_mcp->isListening() ? QStringLiteral("on") : QStringLiteral("off"));
 #endif
         QMessageBox::about(this, Edition::productName(),
             QStringLiteral("<b>%5 %1</b><br>Reference review and analysis for animators.<br><br>"
@@ -1565,11 +1930,154 @@ void MainWindow::showToast(const QString& text, int ms)
 {
     qInfo().noquote() << text;
     m_toast->setText(text);
+    m_toast->setWordWrap(false);
     m_toast->adjustSize();
-    m_toast->move((m_view->width() - m_toast->width()) / 2, m_view->height() - m_toast->height() - 18);
+    // A narrow viewer (portrait clip, view mode): wrap instead of running past its edges.
+    if (const int room = std::max(160, m_view->width() - 24); m_toast->width() > room) {
+        m_toast->setWordWrap(true);
+        m_toast->resize(room, m_toast->heightForWidth(room));
+    }
+    // Simple status messages (e.g. "CHARONOS MCP server on") always sit in the center
+    // of the viewer so they are noticed regardless of where the pointer is.
+    m_toast->move((m_view->width() - m_toast->width()) / 2, (m_view->height() - m_toast->height()) / 2);
     m_toast->show();
     m_toast->raise();
     m_toastTimer.start(ms);
+}
+
+// ================================================================== analysis grids
+
+void MainWindow::persistGrid()
+{
+    if (m_grid) m_grid->save();
+    if (m_view) m_view->update();
+}
+
+void MainWindow::buildGridMenu()
+{
+    QMenu* grid = menuBar()->addMenu(L("Grid", "그리드"));
+    grid->setObjectName(QStringLiteral("GridMenu"));
+    struct Entry { GridOverlay::Overlay id; const char* label; };
+    const Entry entries[] = {
+        {GridOverlay::Thirds,      QT_TRANSLATE_NOOP("MainWindow", "Rule of Thirds")},
+        {GridOverlay::CenterCross, QT_TRANSLATE_NOOP("MainWindow", "Center Crosshair")},
+        {GridOverlay::Uniform,     QT_TRANSLATE_NOOP("MainWindow", "Uniform Grid")},
+        {GridOverlay::Diagonal,    QT_TRANSLATE_NOOP("MainWindow", "Diagonal Grid")},
+        {GridOverlay::Golden,      QT_TRANSLATE_NOOP("MainWindow", "Golden Ratio")},
+        {GridOverlay::SafeArea,    QT_TRANSLATE_NOOP("MainWindow", "Safe Area")},
+        {GridOverlay::Perspective, QT_TRANSLATE_NOOP("MainWindow", "Perspective Grid")},
+        {GridOverlay::Horizon,     QT_TRANSLATE_NOOP("MainWindow", "Horizon Line")},
+    };
+    for (const Entry& e : entries) {
+        QAction* a = grid->addAction(tr(e.label));
+        a->setObjectName(QStringLiteral("GridOverlay%1").arg(int(e.id)));
+        a->setCheckable(true);
+        a->setChecked(m_grid->isActive(e.id));
+        connect(a, &QAction::toggled, this, [this, e](bool on) {
+            m_grid->setActive(e.id, on);
+            persistGrid();
+        });
+    }
+    grid->addSeparator();
+    grid->addAction(L("Grid Settings...", "그리드 설정..."), this, [this] { gridSettingsDialog(); });
+}
+
+void MainWindow::gridSettingsDialog()
+{
+    QDialog dlg(this);
+    dlg.setObjectName(QStringLiteral("GridSettingsDialog"));
+    dlg.setWindowTitle(L("Grid Settings", "그리드 설정"));
+    auto* form = new QFormLayout(&dlg);
+    form->setLabelAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    form->setHorizontalSpacing(10);
+    form->setVerticalSpacing(10);
+
+    // Opacity (0-100%).
+    auto* opacity = new QSlider(Qt::Horizontal);
+    opacity->setRange(0, 100);
+    opacity->setValue(int(std::lround(m_grid->opacity() * 100)));
+    opacity->setFixedWidth(220);
+    auto* opacityValue = new QLabel(QStringLiteral("%1%").arg(opacity->value()));
+    opacityValue->setObjectName(QStringLiteral("Muted"));
+    auto* opacityRow = new QHBoxLayout;
+    opacityRow->setContentsMargins(0, 0, 0, 0);
+    opacityRow->setSpacing(8);
+    opacityRow->addWidget(opacity, 1);
+    opacityRow->addWidget(opacityValue);
+    form->addRow(L("Opacity", "불투명도"), opacityRow);
+    connect(opacity, &QSlider::valueChanged, &dlg, [this, opacityValue](int v) {
+        opacityValue->setText(QStringLiteral("%1%").arg(v));
+        m_grid->setOpacity(v / 100.0);
+        persistGrid();
+    });
+
+    // Grid color: hex field + native picker.
+    auto* colorEdit = new QLineEdit(m_grid->color().name());
+    colorEdit->setObjectName(QStringLiteral("GridColorHex"));
+    colorEdit->setMaxLength(7);
+    auto* colorPick = new QPushButton(L("Pick...", "선택..."));
+    auto* colorPreview = new QLabel;
+    colorPreview->setFixedSize(18, 18);
+    auto setPreview = [colorPreview](const QColor& c) {
+        colorPreview->setStyleSheet(QStringLiteral("background:%1; border:1px solid #555; border-radius:3px;").arg(c.name()));
+    };
+    setPreview(m_grid->color());
+    auto* colorRow = new QHBoxLayout;
+    colorRow->setContentsMargins(0, 0, 0, 0);
+    colorRow->setSpacing(6);
+    colorRow->addWidget(colorPreview);
+    colorRow->addWidget(colorEdit, 1);
+    colorRow->addWidget(colorPick);
+    form->addRow(L("Grid color", "그리드 색상"), colorRow);
+    connect(colorPick, &QPushButton::clicked, &dlg, [this, colorEdit, setPreview, &dlg] {
+        QColorDialog picker(m_grid->color(), &dlg);
+        if (picker.exec() != QDialog::Accepted) return;
+        const QColor c = picker.selectedColor();
+        if (!c.isValid()) return;
+        colorEdit->setText(c.name());
+        setPreview(c);
+        m_grid->setColor(c);
+        persistGrid();
+    });
+    connect(colorEdit, &QLineEdit::textChanged, &dlg, [this, colorEdit, setPreview](const QString& text) {
+        QColor c(text);
+        if (!c.isValid() && text.startsWith(QLatin1Char('#')) && text.size() == 7) return;  // partial hex typing
+        if (!c.isValid()) return;
+        setPreview(c);
+        m_grid->setColor(c);
+        persistGrid();
+    });
+
+    // Line thickness (1.0-4.0 px).
+    auto* thickness = new QDoubleSpinBox;
+    thickness->setRange(1.0, 4.0);
+    thickness->setDecimals(1);
+    thickness->setSingleStep(0.5);
+    thickness->setSuffix(QStringLiteral(" px"));
+    thickness->setValue(m_grid->thickness());
+    form->addRow(L("Line thickness", "선 두께"), thickness);
+    connect(thickness, QOverload<double>::of(&QDoubleSpinBox::valueChanged), &dlg, [this](double v) {
+        m_grid->setThickness(v);
+        persistGrid();
+    });
+
+    // Horizon line position, shown when the horizon overlay is active.
+    auto* horizon = new QDoubleSpinBox;
+    horizon->setRange(0.0, 100.0);
+    horizon->setDecimals(1);
+    horizon->setSuffix(QStringLiteral(" %"));
+    horizon->setValue(m_grid->horizonPosition() * 100.0);
+    form->addRow(L("Horizon position", "지평선 위치"), horizon);
+    connect(horizon, QOverload<double>::of(&QDoubleSpinBox::valueChanged), &dlg, [this](double v) {
+        m_grid->setHorizonPosition(v / 100.0);
+        persistGrid();
+    });
+
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close);
+    connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    form->addRow(buttons);
+    dlg.exec();
+    // Non-modal preview: every change was applied live through persistGrid().
 }
 
 // ================================================================== media / project
@@ -1588,12 +2096,10 @@ void MainWindow::addFolder()
     if (!m_project.folders.contains(name)) m_project.folders << name;
     for (QTreeWidgetItem* item : m_tree->selectedItems())
         if (auto* source = m_project.find(item->data(0, RoleId).toString())) source->folder = name;
-    if (m_tabs->currentIndex() == 0 && m_clipList->currentItem())
-        if (auto* source = m_project.find(m_clipList->currentItem()->data(RoleId).toString())) source->folder = name;
     setDirty(true); refreshProjectTree(); refreshClipList();
 }
 
-void MainWindow::createCanvas(QString name, QSize size, int count, double fps)
+bool MainWindow::createCanvas(QString name, QSize size, int count, double fps, QColor bg)
 {
     stopPlayback();
     Source source;
@@ -1601,18 +2107,164 @@ void MainWindow::createCanvas(QString name, QSize size, int count, double fps)
     source.media.kind = MediaRef::Kind::Canvas;
     source.media.fileName = name.trimmed().isEmpty() ? L("2D Animation", "2D 애니메이션") : name.trimmed();
     source.media.width = size.width(); source.media.height = size.height();
+    source.media.canvasColor = bg.isValid() ? bg : Qt::white;
     source.frameCount = count; source.fps = fps;
-    if (!openServerFor(source)) return;
+    if (!openServerFor(source)) return false;
     m_project.sources.append(source);
     appendToTimeline({ source.id });
     refreshProjectTree(); refreshClipList(); setSolo(source.id);
+    // setSolo() opens the 2D animation workspace (Easy 2D Animation + Layers); the timeline is
+    // left closed and remains available from the Window menu.
     setDirty(true);
     showToast(L("2D animation ready · draw a new key on any frame", "2D 애니메이션 준비 완료 · 원하는 프레임에 새 키를 그리세요"));
+    return true;
 }
 
 void MainWindow::newCanvasDialog()
 {
     showNewProjectDialog(true);
+}
+
+// ---------------------------------------------------------------------------- images (2D animation)
+//
+// Imported pictures are ordinary image annotations: they live in Source::annotations like every
+// other object, so Hold/Explicit Only exposure, layers, thumbnails and export all keep working.
+
+QStringList MainWindow::imageNameFilters()
+{
+    QStringList exts;
+    for (const QByteArray& fmt : QImageReader::supportedImageFormats()) {
+        const QString suffix = QString::fromLatin1(fmt).trimmed().toLower();
+        if (!suffix.isEmpty()) exts << QStringLiteral("*.") + suffix;
+    }
+    exts.removeDuplicates();
+    if (exts.isEmpty()) return { QStringLiteral("Images (*.png *.jpg *.jpeg)") };
+    return { L("Images (%1)", "이미지 (%1)").arg(exts.join(QLatin1Char(' '))) };
+}
+
+bool MainWindow::isSupportedImage(const QString& path)
+{
+    // Content check: Qt can read the header and knows a decoder for it.
+    QImageReader reader(path);
+    if (!reader.canRead()) return false;
+    const QSize size = reader.size();
+    return size.isValid() && !size.isEmpty();
+}
+
+static QString imageToDataUrl(const QImage& img)
+{
+    // Embedded as a lossless PNG data URL: the project is self-contained, so an imported picture
+    // survives the original file being moved, renamed or deleted.
+    QByteArray png;
+    QBuffer buffer(&png);
+    if (!buffer.open(QIODevice::WriteOnly)) return {};
+    if (!img.save(&buffer, "PNG")) return {};
+    return QString::fromLatin1("data:image/png;base64,") + QString::fromLatin1(png.toBase64());
+}
+
+void MainWindow::importImage()
+{
+    if (m_soloId.isEmpty()) {
+        showToast(L("Open a 2D animation canvas first", "먼저 2D 애니메이션 캔버스를 여세요"));
+        return;
+    }
+    const Source* src = m_project.find(m_soloId);
+    if (!src || src->media.kind != MediaRef::Kind::Canvas) {
+        showToast(L("Images can only be imported in 2D Animation mode", "이미지는 2D 애니메이션 모드에서만 가져올 수 있습니다"));
+        return;
+    }
+    const QString path = QFileDialog::getOpenFileName(this, L("Import Image", "이미지 가져오기"),
+                                                     QSettings().value("import/dir").toString(),
+                                                     imageNameFilters().join(QStringLiteral(";;")));
+    if (path.isEmpty()) return;
+    QSettings().setValue("import/dir", QFileInfo(path).absolutePath());
+    insertImageFile(path);
+}
+
+void MainWindow::insertImageFile(const QString& path)
+{
+    const EditTarget t = editTarget();
+    if (!t) return;
+    if (activeLayerLocked()) {
+        showToast(L("The active layer is locked — unlock it to insert an image",
+                    "현재 레이어가 잠겨 있습니다 — 잠금을 해제하세요"));
+        return;
+    }
+    // The real decode is the validation: extension filters are only a convenience.
+    QImageReader reader(path);
+    const QImage img = reader.read();
+    if (img.isNull()) {
+        showToast(L("This file is not a supported image", "지원되지 않는 이미지 파일입니다"));
+        return;
+    }
+    const QSizeF media(t.size);
+    if (media.isEmpty()) return;
+
+    // Fit inside the canvas preserving the aspect ratio; never upscale a small source.
+    const double k = std::min({1.0, media.width() / img.width(), media.height() / img.height()});
+    const double w = img.width() * k, h = img.height() * k;
+
+    const QString lid = activeLayerId();
+    if (lid.isEmpty() || !layers::visible(layerSession(), lid) || layers::locked(layerSession(), lid)) {
+        showToast(L("The active layer is hidden or locked — select a visible, unlocked layer", "현재 레이어가 숨겨져 있거나 잠겼습니다 — 보이는 잠금 해제 레이어를 선택하세요"));
+        return;
+    }
+    Annotation a;
+    a.id = Annotation::newId();
+    a.type = QStringLiteral("image");
+    a.layerId = lid;
+    a.src = imageToDataUrl(img);
+    if (a.src.isEmpty()) {
+        showToast(L("Could not encode the image", "이미지를 인코딩할 수 없습니다"));
+        return;
+    }
+    a.w = w / media.width();
+    a.h = h / media.height();
+    a.x = (1.0 - a.w) / 2.0;  // centred inside the canvas
+    a.y = (1.0 - a.h) / 2.0;
+
+    const int f = t.frame;
+    beginEdit(t.source->id, f);
+    t.source->editable(f, m_drawingMode).append(a);
+    commitEdit();
+
+    // Select it and show the transform gizmo: the user can move and resize before doing anything
+    // else. Escape cancels the insertion (Edit > Escape).
+    m_justInsertedImageId = a.id;
+    setTool(Tool::Select);
+    m_view->setSelection({ a.id });
+    showToast(L("Image inserted · drag the handles to resize, Enter to confirm",
+                "이미지를 넣었습니다 · 핸들을 드래그해 크기 조절, Enter로 확정"));
+}
+
+bool MainWindow::isCanvasSolo() const
+{
+    if (m_soloId.isEmpty()) return false;
+    const Source* s = m_project.find(m_soloId);
+    return s && s->media.kind == MediaRef::Kind::Canvas;
+}
+
+void MainWindow::confirmImageInsert()
+{
+    // Enter / Return (or simply doing something else) finishes the placement.
+    m_justInsertedImageId.clear();
+}
+
+bool MainWindow::cancelImageInsert()
+{
+    if (m_justInsertedImageId.isEmpty()) return false;
+    const QString id = m_justInsertedImageId;
+    m_justInsertedImageId.clear();
+    const EditTarget t = editTarget();
+    if (!t) return false;
+    // Remove only the image, leaving every other annotation and the sparse key layout untouched.
+    beginEdit(t.source->id, t.frame);
+    for (auto it = t.source->annotations.begin(); it != t.source->annotations.end(); ++it)
+        it->second.removeIf([&](const Annotation& a) { return a.id == id; });
+    commitEdit();
+    m_view->clearSelection();
+    showToast(L("Image insertion cancelled", "이미지 삽입을 취소했습니다"));
+    return true;
 }
 
 void MainWindow::scrubRelative(int frames)
@@ -1652,28 +2304,160 @@ void MainWindow::runConsoleCommand(const QString& command)
 
 void MainWindow::importDialog()
 {
+#ifdef Q_OS_ANDROID
+    // The phone's own file browser (SAF) instead of Qt's dialog; the helper hands back plain paths.
+    Platform::pickMediaFiles([this](const QStringList& files) {
+        if (files.isEmpty()) return;
+        importPaths(files);
+    });
+#else
     QSettings s;
     const QStringList files = QFileDialog::getOpenFileNames(this, L("Import Media", "미디어 가져오기"),
-                                                            s.value("lastMediaDir").toString(), mediaFilter());
+                                                            s.value("lastMediaDir").toString(), mediaFilter(m_viewport3dPluginEnabled));
     if (files.isEmpty()) return;
     s.setValue("lastMediaDir", QFileInfo(files.first()).absolutePath());
     importPaths(files);
+#endif
 }
 
 void MainWindow::openPaths(const QStringList& paths)
 {
     if (paths.isEmpty()) return;
     const QString suffix = QFileInfo(paths.first()).suffix().toLower();
-    if (suffix == Project::kExtension || suffix == "json") {
+    if (suffix == Project::kExtension || suffix == "frvm" || suffix == "json") {
         loadProject(paths.first());
         return;
     }
     importPaths(paths);
 }
 
+AdjustStack MainWindow::fxAt(const TimelineClip* clip, const QString& sourceId, int64_t local) const
+{
+    const Source* s = m_project.find(sourceId);
+    return adjust::at(adjust::combined(s ? s->adjust : AdjustStack{}, clip ? clip->adjust : AdjustStack{}), local);
+}
+
+QString MainWindow::registerModel3DSource(const QString& path)
+{
+    const QFileInfo fi(path);
+    if (!fi.exists() || !fi.isFile() || !Mesh3D::isSupportedExtension(path)) return {};
+    const QString absPath = fi.absoluteFilePath();
+    for (const Source& existing : m_project.sources) {
+        if (existing.media.isModel3D() &&
+            QFileInfo(existing.media.path).absoluteFilePath().compare(absPath, Qt::CaseInsensitive) == 0) {
+            return existing.id;
+        }
+    }
+    Source s;
+    s.id = Project::newSourceId();
+    s.media.kind = MediaRef::Kind::Model3D;
+    s.media.path = absPath;
+    s.media.fileName = fi.fileName();
+    s.fps = m_project.timeline.fps > 0 ? m_project.timeline.fps : 24.0;
+    m_project.sources.append(s);
+    setDirty(true);
+    refreshProjectTree();
+    return s.id;
+}
+
+void MainWindow::openModel3DPath(const QString& path)
+{
+    if (path.isEmpty()) return;
+    if (!m_viewport3dPluginEnabled && m_plugins) {
+        QString err;
+        if (!m_plugins->setEnabled(QStringLiteral("org.charonos.viewport3d"), true, &err) && !err.isEmpty())
+            showToast(err, 4200);
+        syncOfficialPlugins(true);
+    }
+    const QString id = registerModel3DSource(path);
+    if (id.isEmpty()) {
+        showToast(L("Not a 3D model CHARONOS can open: %1", "CHARONOS에서 열 수 없는 3D 모델입니다: %1").arg(QFileInfo(path).fileName()), 4200);
+        return;
+    }
+    openModel3DSource(id);
+    if (isMinimized()) showNormal();
+    raise();
+    activateWindow();
+}
+
+void MainWindow::openModel3DSource(const QString& sourceId)
+{
+    const Source* s = m_project.find(sourceId);
+    if (!s || !s->media.isModel3D()) return;
+    if (!m_viewport3dPluginEnabled || !m_viewport3d) {
+        showToast(L("Enable the 3D Viewport official plugin in Edit → Plugins to view 3D models",
+                    "3D 모델을 보려면 편집 → 플러그인에서 3D 뷰포트 공식 플러그인을 활성화하세요"), 3600);
+        return;
+    }
+    m_activeModel3dId = s->id;
+    setViewport3dActive(true);
+    QString err;
+    if (!m_viewport3d->loadModelFile(s->media.path, &err, false) && !err.isEmpty())
+        showToast(err, 4200);
+    sync3DTimelineRange();
+    refreshProjectTree();
+    refreshAnnotations();
+}
+
+Source* MainWindow::ensureActive3DSource()
+{
+    if (!m_activeModel3dId.isEmpty()) {
+        if (Source* s = m_project.find(m_activeModel3dId); s && s->media.isModel3D()) return s;
+    }
+    for (Source& s : m_project.sources) {
+        if (s.media.isModel3D()) {
+            m_activeModel3dId = s.id;
+            return &s;
+        }
+    }
+    // Create an in-session 3D scene source so annotations drawn on sample primitives persist & undo cleanly.
+    Source s;
+    s.id = Project::newSourceId();
+    s.media.kind = MediaRef::Kind::Model3D;
+    s.media.fileName = (m_viewport3d && m_viewport3d->canvas() && !m_viewport3d->canvas()->mesh().name.isEmpty())
+                           ? m_viewport3d->canvas()->mesh().name
+                           : L("3D Scene", "3D 씬");
+    s.fps = m_project.timeline.fps > 0 ? m_project.timeline.fps : 24.0;
+    s.frameCount = std::max(1, m_total3dFrames);
+    m_project.sources.append(s);
+    m_activeModel3dId = s.id;
+    refreshProjectTree();
+    return m_project.find(m_activeModel3dId);
+}
+
+void MainWindow::sync3DTimelineRange()
+{
+    int frames = 240;
+    if (m_viewport3d && m_viewport3d->canvas()) {
+        const Mesh3D& mesh = m_viewport3d->canvas()->mesh();
+        if (mesh.isAnimated()) {
+            frames = mesh.animationFrameCount();
+            if (mesh.animationFps > 1.0 && mesh.animationFps <= 240.0)
+                m_project.timeline.fps = mesh.animationFps;
+        }
+    }
+    if (Source* s = m_project.find(m_activeModel3dId); s && s->media.isModel3D()) {
+        if (m_viewport3d && m_viewport3d->canvas() && m_viewport3d->canvas()->mesh().isAnimated())
+            s->frameCount = frames;
+        else if (s->frameCount > 0)
+            frames = s->frameCount;
+        else
+            s->frameCount = frames;
+    }
+    m_total3dFrames = std::max(1, frames);
+    m_current3dFrame = std::clamp(m_current3dFrame, 0, m_total3dFrames - 1);
+    m_current = m_current3dFrame;
+    if (m_timeline) {
+        m_timeline->setFrameCount(m_total3dFrames);
+        m_timeline->setCurrent(m_current3dFrame);
+        updateReadout();
+        m_timeline->setRates(viewFps(), 0);
+    }
+}
+
 QStringList MainWindow::importPaths(const QStringList& paths, bool toTimeline)
 {
-    QStringList images, videos;
+    QStringList images, videos, models3d;
     const int firstNew = int(m_project.sources.size());
     for (const QString& p : paths) {
         if (QFileInfo(p).isDir()) {
@@ -1682,7 +2466,10 @@ QStringList MainWindow::importPaths(const QStringList& paths, bool toTimeline)
             QStringList childFiles, childDirs;
             for (const QFileInfo& child : QDir(p).entryInfoList(QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name)) {
                 if (child.isDir() && !child.isSymLink()) childDirs << child.absoluteFilePath();
-                else if (ImageSequenceSource::isImageFile(child.filePath()) || QStringList{"mp4","mov","m4v","mkv","avi","webm","mxf","wmv","mpg","mpeg","gif"}.contains(child.suffix().toLower())) childFiles << child.absoluteFilePath();
+                else if (ImageSequenceSource::isImageFile(child.filePath())
+                         || QStringList{"mp4","mov","m4v","mkv","avi","webm","mxf","wmv","mpg","mpeg","gif"}.contains(child.suffix().toLower())
+                         || (m_viewport3dPluginEnabled && Mesh3D::isSupportedExtension(child.filePath())))
+                    childFiles << child.absoluteFilePath();
             }
             const int before = m_project.sources.size();
             QSet<QString> imported;
@@ -1697,7 +2484,17 @@ QStringList MainWindow::importPaths(const QStringList& paths, bool toTimeline)
             for (int i = before; i < m_project.sources.size(); ++i) m_project.sources[i].folder = folder;
             for (const auto& dir : childDirs) importPaths({dir}, toTimeline);
             setDirty(true); refreshProjectTree();
-        } else (ImageSequenceSource::isImageFile(p) ? images : videos) << QFileInfo(p).absoluteFilePath();
+        } else if (Mesh3D::isSupportedExtension(p)) {
+            models3d << QFileInfo(p).absoluteFilePath();
+        } else {
+            (ImageSequenceSource::isImageFile(p) ? images : videos) << QFileInfo(p).absoluteFilePath();
+        }
+    }
+
+    QString firstModel3dId;
+    for (const QString& m3d : models3d) {
+        const QString id = registerModel3DSource(m3d);
+        if (firstModel3dId.isEmpty() && !id.isEmpty()) firstModel3dId = id;
     }
 
     const int before = m_project.sources.size();
@@ -1716,6 +2513,11 @@ QStringList MainWindow::importPaths(const QStringList& paths, bool toTimeline)
     }
     QStringList added;
     for (int i = firstNew; i < m_project.sources.size(); ++i) added << m_project.sources[i].id;
+
+    if (!firstModel3dId.isEmpty() && videos.isEmpty() && images.isEmpty()) {
+        openModel3DSource(firstModel3dId);
+        return added;
+    }
     if (m_project.sources.size() == before) return added;
 
     setDirty(true);
@@ -1749,6 +2551,7 @@ bool MainWindow::addSource(MediaRef ref, double fps, bool toTimeline)
 
 bool MainWindow::openServerFor(Source& s)
 {
+    if (s.media.isModel3D()) return true;
     m_timingInfo.remove(s.id);
     QApplication::setOverrideCursor(Qt::WaitCursor);
     showToast(L("Analyzing: %1", "분석 중: %1").arg(QFileInfo(s.media.firstFile()).fileName()), 60000);
@@ -1756,7 +2559,7 @@ bool MainWindow::openServerFor(Source& s)
     QString error;
     std::unique_ptr<FrameSource> source;
     if (s.media.kind == MediaRef::Kind::Canvas)
-        source = std::make_unique<CanvasSource>(QSize(s.media.width, s.media.height), s.frameCount, s.fps);
+        source = std::make_unique<CanvasSource>(QSize(s.media.width, s.media.height), s.frameCount, s.fps, s.media.canvasColor);
     else source = MediaLibrary::openSource(s.media.isSequence(), s.media.path, s.media.frames, s.fps, &error);
     QApplication::restoreOverrideCursor();
     m_toast->hide();
@@ -1805,6 +2608,8 @@ void MainWindow::removeSource(const QString& id)
     invalidateMix();
     if (m_soloId == id) m_soloId.clear();
     if (m_compareId == id) setCompareMode(CompareMode::Off), m_compareId.clear();
+    for (QString& extra : m_compareExtra)
+        if (extra == id) extra.clear();
     m_undo.erase(std::remove_if(m_undo.begin(), m_undo.end(), [&](const Edit& e) { return e.sourceId == id; }), m_undo.end());
     m_redo.erase(std::remove_if(m_redo.begin(), m_redo.end(), [&](const Edit& e) { return e.sourceId == id; }), m_redo.end());
     setDirty(true);
@@ -1844,9 +2649,21 @@ bool MainWindow::loadProject(const QString& path)
     m_undo.clear();
     m_redo.clear();
     m_soloId.clear();
+    m_activeModel3dId.clear();
     m_compareId.clear();
     setCompareMode(CompareMode::Off);
+    // The frame strip is 2D-animation-only: opening any other project must not leave it visible.
+    if (m_animDock) m_animDock->hide();
     m_project = p;
+    {
+        Session& ls = m_project.session();
+        if (ls.activeLayerId.isEmpty() || !layers::visible(ls, ls.activeLayerId)) {
+            const QString next = layers::firstVisibleId(ls, ls.activeLayerId);
+            if (!next.isEmpty()) ls.activeLayerId = next;
+        }
+    }
+    m_layerFocusId = m_project.session().effectiveActiveId();
+    invalidateLayerThumbs();
     m_noteSource.clear();
     m_noteFrame = -1;
     m_noteDirty = false;
@@ -1864,7 +2681,10 @@ bool MainWindow::loadProject(const QString& path)
                 const QStringList files = QFileDialog::getOpenFileNames(this, L("Locate: %1", "원본 찾기: %1").arg(hint),
                                                                         QFileInfo(path).absolutePath(), mediaFilter());
                 if (!files.isEmpty()) {
-                    if (ImageSequenceSource::isImageFile(files.first())) {
+                    if (Mesh3D::isSupportedExtension(files.first())) {
+                        s.media.kind = MediaRef::Kind::Model3D;
+                        s.media.path = files.first();
+                    } else if (ImageSequenceSource::isImageFile(files.first())) {
                         s.media.kind = MediaRef::Kind::ImageSequence;
                         s.media.frames = files.size() == 1 ? ImageSequenceSource::expandSequence(files.first())
                                                            : ImageSequenceSource::naturalSorted(files);
@@ -1891,27 +2711,40 @@ bool MainWindow::loadProject(const QString& path)
     refreshClipList();
     rebuildSequence();
     goToFrame(0);
+    updateResolutionMenu(currentSourceMediaSize());
     setDirty(legacy || relinked);
-    refreshNotes();
-    syncNoteEditor();
-    refreshMotionGraph();
+    refreshAllPanels();
     showToast(L("Opened: %1", "열림: %1").arg(QFileInfo(path).fileName()));
     return true;
 }
 
 bool MainWindow::saveProject(bool saveAs)
 {
+    flushFxEdit();
     m_view->commitEdits();
     commitNoteEditor();
     if (m_pending) commitEdit();
-    if (m_project.sources.isEmpty()) return false;
+    // An empty active session is still a valid project (other sessions may hold the work):
+    // never refuse to save just because the current session has no sources.
+    // The compare canvas lives outside the project until the mode is switched; flush it so
+    // annotations drawn in compare view are not silently lost on save.
+    if (m_compareMode != CompareMode::Off && m_project.hasSessions()) {
+        const int idx = static_cast<int>(m_compareMode) - 1;
+        if (idx >= 0 && idx < 5) m_project.session().compareCanvases[idx] = m_compareSource.annotations;
+    }
     QString path = m_projectPath;
     if (saveAs || path.isEmpty()) {
         QSettings s;
-        const QString base = QFileInfo(m_project.sources.first().media.fileName).completeBaseName();
-        const QString dir = s.value("lastProjectDir", QFileInfo(m_project.sources.first().media.firstFile()).absolutePath()).toString();
+        QString base = QStringLiteral("project");
+        QString dir = s.value("lastProjectDir", Platform::documentsDir()).toString();
+        if (!m_project.sources.isEmpty()) {
+            const QString name = QFileInfo(m_project.sources.first().media.fileName).completeBaseName();
+            if (!name.isEmpty()) base = name;
+            const QString first = m_project.sources.first().media.firstFile();
+            if (!first.isEmpty()) dir = QFileInfo(first).absolutePath();
+        }
         path = QFileDialog::getSaveFileName(this, L("Save Project", "프로젝트 저장"),
-                                            dir + "/" + (base.isEmpty() ? "project" : base) + "." + Project::kExtension,
+                                            dir + "/" + base + "." + Project::kExtension,
                                             projectFilter());
         if (path.isEmpty()) return false;
         if (QFileInfo(path).suffix().isEmpty()) path += QStringLiteral(".") + Project::kExtension;
@@ -1933,7 +2766,7 @@ bool MainWindow::maybeSave()
     m_view->commitEdits();
     commitNoteEditor();
     if (m_pending) commitEdit();
-    if (!m_dirty || m_project.sources.isEmpty()) return true;
+    if (!m_dirty) return true;
     const auto r = QMessageBox::question(this, L("Unsaved Changes", "저장하지 않은 변경 사항"),
                                          L("Save your changes?", "변경 사항을 저장할까요?"),
                                          QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel);
@@ -1951,50 +2784,876 @@ void MainWindow::showNewProjectDialog(bool animation)
     QDialog dialog(this);
     dialog.setObjectName("NewProjectDialog");
     dialog.setWindowTitle(L("New Project", "새 프로젝트"));
-    dialog.setMinimumWidth(420);
+    dialog.setWindowFlag(Qt::MSWindowsFixedSizeDialogHint);
     auto* layout = new QVBoxLayout(&dialog);
-    auto* form = new QFormLayout;
-    auto* type = new QComboBox; type->setObjectName("ProjectType");
-    type->addItems({L("Video review / Empty project", "동영상 리뷰 / 빈 프로젝트"), L("2D Animation", "2D 애니메이션")});
-    type->setCurrentIndex(animation ? 1 : 0);
-    auto* name = new QLineEdit(L("Untitled", "제목 없음")); name->setObjectName("ProjectName");
-    form->addRow(L("Project type", "프로젝트 종류"), type);
-    form->addRow(L("Name", "이름"), name);
-    layout->addLayout(form);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(0);
+    layout->setSizeConstraint(QLayout::SetDefaultConstraint);
+
+    auto ytDlpPath = []() -> QString {
+#ifdef Q_OS_WIN
+        const QString bundled = QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("yt-dlp.exe"));
+        if (QFileInfo::exists(bundled)) return bundled;
+        return QStandardPaths::findExecutable(QStringLiteral("yt-dlp.exe"));
+#else
+        return QStandardPaths::findExecutable(QStringLiteral("yt-dlp"));
+#endif
+    };
+    const bool haveDownloader = !ytDlpPath().isEmpty();
+
+    auto makeDivider = [] {
+        auto* d = new QFrame;
+        d->setObjectName("NPDivider");
+        d->setFrameShape(QFrame::HLine);
+        d->setFixedHeight(1);
+        return d;
+    };
+    auto makeHeading = [](const QString& text) {
+        auto* lab = new QLabel(text);
+        lab->setObjectName("SectionHeading");
+        return lab;
+    };
+    auto makeCard = [](const QString& heading = QString()) {
+        auto* card = new QFrame;
+        card->setObjectName("SettingsCard");
+        auto* v = new QVBoxLayout(card);
+        v->setContentsMargins(14, 12, 14, 12);
+        v->setSpacing(10);
+        if (!heading.isEmpty()) {
+            auto* h = new QLabel(heading, card);
+            h->setObjectName("SectionHeading");
+            v->addWidget(h);
+        }
+        return std::pair{ card, v };
+    };
+
+    auto* body = new QWidget;
+    auto* bodyRow = new QHBoxLayout(body);
+    bodyRow->setContentsMargins(0, 0, 0, 0);
+    bodyRow->setSpacing(0);
+
+    auto* sidebar = new QWidget;
+    sidebar->setObjectName("TypeSidebar");
+    sidebar->setAttribute(Qt::WA_StyledBackground);
+    sidebar->setFixedWidth(188);
+    auto* sv = new QVBoxLayout(sidebar);
+    sv->setContentsMargins(14, 18, 14, 16);
+    sv->setSpacing(8);
+
+    auto* sideCaption = new QLabel(L("PROJECT TYPE", "프로젝트 유형"), sidebar);
+    sideCaption->setObjectName("SidebarSectionLabel");
+    sv->addWidget(sideCaption);
+
+    auto makeTypeButton = [](const QString& text, const QString& sub, const QString& icon) {
+        auto* b = new QPushButton;
+        b->setObjectName("TypeCard");
+        b->setCheckable(true);
+        b->setCursor(Qt::PointingHandCursor);
+        b->setFixedSize(160, 88);
+        auto* v = new QVBoxLayout(b);
+        v->setContentsMargins(10, 10, 10, 9);
+        v->setSpacing(4);
+        auto* ico = new QLabel;
+        ico->setAttribute(Qt::WA_TransparentForMouseEvents);
+        ico->setPixmap(Icons::icon(icon).pixmap(30, 30));
+        ico->setAlignment(Qt::AlignCenter);
+        v->addWidget(ico);
+        auto* lab = new QLabel(text);
+        lab->setAttribute(Qt::WA_TransparentForMouseEvents);
+        lab->setAlignment(Qt::AlignCenter);
+        lab->setObjectName("TypeCardLabel");
+        v->addWidget(lab);
+        auto* subLab = new QLabel(sub);
+        subLab->setAttribute(Qt::WA_TransparentForMouseEvents);
+        subLab->setAlignment(Qt::AlignCenter);
+        subLab->setObjectName("TypeCardSub");
+        v->addWidget(subLab);
+        return b;
+    };
+    auto* videoTypeBtn = makeTypeButton(L("Video", "동영상"), L("Review & annotate", "리뷰 · 주석"), QStringLiteral("project-video"));
+    auto* animTypeBtn = makeTypeButton(L("2D Animation", "2D 애니메이션"), L("Frame-by-frame canvas", "프레임 드로잉 캔버스"), QStringLiteral("brush"));
+    auto* anim3dTypeBtn = makeTypeButton(L("3D Animation", "3D 애니메이션"), L("FBX · OBJ · USD · ABC", "FBX · OBJ · USD · ABC"), QStringLiteral("box"));
+    anim3dTypeBtn->setProperty("projectType", QStringLiteral("3d"));
+    anim3dTypeBtn->setVisible(m_viewport3dPluginEnabled);
+
+    auto* typeGroup = new QButtonGroup(&dialog);
+    typeGroup->setExclusive(true);
+    typeGroup->addButton(videoTypeBtn, 0);
+    typeGroup->addButton(animTypeBtn, 1);
+    typeGroup->addButton(anim3dTypeBtn, 2);
+    sv->addWidget(videoTypeBtn);
+    sv->addWidget(animTypeBtn);
+    sv->addWidget(anim3dTypeBtn);
+    sv->addStretch(1);
+    bodyRow->addWidget(sidebar);
+
+    auto* right = new QWidget;
+    right->setObjectName("CustomizePanel");
+    right->setAttribute(Qt::WA_StyledBackground);
+    auto* rv = new QVBoxLayout(right);
+    rv->setContentsMargins(24, 18, 24, 16);
+    rv->setSpacing(12);
+
+    auto* headerRow = new QHBoxLayout;
+    headerRow->setContentsMargins(0, 0, 0, 0);
+    headerRow->setSpacing(10);
+    auto* titleIcon = new QLabel;
+    titleIcon->setFixedSize(28, 28);
+    titleIcon->setAlignment(Qt::AlignCenter);
+    headerRow->addWidget(titleIcon, 0, Qt::AlignVCenter);
+    auto* titleCol = new QVBoxLayout;
+    titleCol->setContentsMargins(0, 0, 0, 0);
+    titleCol->setSpacing(2);
+    auto* titleLabel = new QLabel;
+    titleLabel->setObjectName("DialogTitle");
+    auto* subtitleLabel = new QLabel;
+    subtitleLabel->setObjectName("DialogSubtitle");
+    titleCol->addWidget(titleLabel);
+    titleCol->addWidget(subtitleLabel);
+    headerRow->addLayout(titleCol, 1);
+    rv->addLayout(headerRow);
+    rv->addWidget(makeDivider());
+
+    auto [nameCard, nameCardLayout] = makeCard();
+    auto* name = new QLineEdit(animation ? L("Canvas 1", "캔버스 1") : L("Session 1", "세션 1"));
+    name->setObjectName("ProjectName");
+    name->setFixedHeight(Ui::controlMd);
+    auto* nameRow = new QHBoxLayout;
+    nameRow->setContentsMargins(0, 0, 0, 0);
+    nameRow->setSpacing(10);
+    auto* nameIcon = new QLabel;
+    nameIcon->setPixmap(Icons::icon("project-name").pixmap(18, 18));
+    nameIcon->setFixedWidth(20);
+    nameRow->addWidget(nameIcon);
+    auto* nameLabel = new QLabel(L("Project Name", "프로젝트 이름"));
+    nameLabel->setObjectName("FormKey");
+    nameLabel->setFixedWidth(104);
+    nameRow->addWidget(nameLabel);
+    nameRow->addWidget(name, 1);
+    nameCardLayout->addLayout(nameRow);
+    rv->addWidget(nameCard);
+
+    auto* stack = new QStackedWidget;
+    rv->addWidget(stack, 1);
+    bodyRow->addWidget(right, 1);
+    layout->addWidget(body, 1);
+
+    auto* footer = new QWidget;
+    footer->setObjectName("DialogFooter");
+    footer->setAttribute(Qt::WA_StyledBackground);
+    footer->setFixedHeight(58);
+    auto* footerLayout = new QHBoxLayout(footer);
+    footerLayout->setContentsMargins(20, 0, 24, 0);
+    auto* footerHint = new QLabel(L("Unsaved work in the current session will prompt before replacing.", "현재 세션에 저장되지 않은 변경 사항이 있으면 교체 전에 확인합니다."), footer);
+    footerHint->setObjectName("FooterHint");
+    footerLayout->addWidget(footerHint);
+    footerLayout->addStretch(1);
+    layout->addWidget(footer);
+
+    int typeValue = animation ? 1 : 0;
+
+    // ---- Page 1: 2D Animation Canvas ----
     auto* canvas = new QWidget;
-    auto* fields = new QFormLayout(canvas); fields->setContentsMargins(0, 0, 0, 0);
-    auto* width = new QSpinBox; width->setObjectName("CanvasWidth"); width->setRange(16, 8192); width->setValue(1920);
-    auto* height = new QSpinBox; height->setObjectName("CanvasHeight"); height->setRange(16, 8192); height->setValue(1080);
-    auto* frames = new QSpinBox; frames->setObjectName("CanvasFrames"); frames->setRange(1, 100000); frames->setValue(240);
-    auto* fps = new QDoubleSpinBox; fps->setObjectName("CanvasFps"); fps->setRange(1, 240); fps->setDecimals(3); fps->setValue(24);
-    fields->addRow(L("Width", "너비"), width); fields->addRow(L("Height", "높이"), height);
-    fields->addRow(L("Frames", "프레임 수"), frames); fields->addRow("FPS", fps);
-    layout->addWidget(canvas); canvas->setVisible(animation);
-    connect(type, &QComboBox::currentIndexChanged, canvas, [canvas](int index) { canvas->setVisible(index == 1); });
+    canvas->setObjectName("CanvasOptions");
+    canvas->setAttribute(Qt::WA_StyledBackground);
+    auto* cv = new QVBoxLayout(canvas);
+    cv->setContentsMargins(0, 0, 0, 0);
+    cv->setSpacing(10);
+
+    auto [presetCard, presetCardLayout] = makeCard(L("Resolution Presets", "해상도 프리셋"));
+
+    struct Preset {
+        const char* label;
+        const char* icon;
+        int w, h;
+    };
+    const QVector<Preset> kPresets = {
+        {"HD", "monitor", 1280, 720},
+        {"Full HD", "monitor", 1920, 1080},
+        {"2K", "monitor", 2560, 1440},
+        {"4K", "monitor", 3840, 2160},
+        {"Square", "aspect-square", 1080, 1080},
+        {"Portrait", "aspect-portrait", 1080, 1920},
+    };
+    auto* presetRow = new QHBoxLayout;
+    presetRow->setContentsMargins(0, 0, 0, 0);
+    presetRow->setSpacing(8);
+    QVector<QPushButton*> presetButtons;
+    for (int i = 0; i < kPresets.size(); ++i) {
+        const Preset& p = kPresets.at(i);
+        auto* b = new QPushButton;
+        b->setObjectName("PresetCard");
+        b->setCheckable(true);
+        b->setCursor(Qt::PointingHandCursor);
+        b->setFixedSize(110, 82);
+        b->setProperty("presetIndex", i);
+        auto* v = new QVBoxLayout(b);
+        v->setContentsMargins(4, 8, 4, 6);
+        v->setSpacing(3);
+        auto* ico = new QLabel;
+        ico->setAttribute(Qt::WA_TransparentForMouseEvents);
+        ico->setPixmap(Icons::icon(QString::fromLatin1(p.icon)).pixmap(22, 22));
+        ico->setAlignment(Qt::AlignCenter);
+        v->addWidget(ico);
+        auto* nm = new QLabel(tr(p.label));
+        nm->setAttribute(Qt::WA_TransparentForMouseEvents);
+        nm->setAlignment(Qt::AlignCenter);
+        nm->setObjectName("PresetName");
+        v->addWidget(nm);
+        auto* rs = new QLabel(QStringLiteral("%1 × %2").arg(p.w).arg(p.h));
+        rs->setAttribute(Qt::WA_TransparentForMouseEvents);
+        rs->setAlignment(Qt::AlignCenter);
+        rs->setObjectName("PresetSize");
+        v->addWidget(rs);
+        b->setLayout(v);
+        presetRow->addWidget(b);
+        presetButtons.append(b);
+    }
+    presetRow->addStretch(1);
+    presetCardLayout->addLayout(presetRow);
+    cv->addWidget(presetCard);
+
+    auto [customCard, customCardLayout] = makeCard(L("Canvas & Timing", "캔버스 및 타이밍"));
+
+    auto makeField = [](const QString& label, QWidget* field, int width) {
+        auto* box = new QWidget;
+        auto* v = new QVBoxLayout(box);
+        v->setContentsMargins(0, 0, 0, 0);
+        v->setSpacing(4);
+        auto* lab = new QLabel(label);
+        lab->setObjectName("FormKey");
+        v->addWidget(lab);
+        field->setFixedSize(width, Ui::controlMd);
+        v->addWidget(field);
+        return box;
+    };
+
+    auto* width = new QSpinBox;
+    width->setObjectName("CanvasWidth");
+    width->setRange(16, 8192);
+    width->setValue(1280);
+    width->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    auto* height = new QSpinBox;
+    height->setObjectName("CanvasHeight");
+    height->setRange(16, 8192);
+    height->setValue(720);
+    height->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    auto* frames = new QSpinBox;
+    frames->setObjectName("CanvasFrames");
+    frames->setRange(1, 240);
+    frames->setValue(24);
+    frames->setSuffix(L(" fps", " fps"));
+    frames->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    frames->setToolTip(L("Frame rate (frames per second)", "초당 프레임 수"));
+    auto* videoLength = new QSpinBox;
+    videoLength->setObjectName("VideoLengthFrames");
+    videoLength->setRange(1, 1000000);
+    videoLength->setValue(240);
+    videoLength->setSuffix(L(" frames", " 프레임"));
+    videoLength->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    videoLength->setToolTip(L("Video length in frames", "프레임 단위 영상 길이"));
+
+    double aspect = 1280.0 / 720.0;
+    auto* customGroup = new QWidget;
+    auto* cg = new QHBoxLayout(customGroup);
+    cg->setContentsMargins(0, 0, 0, 0);
+    cg->setSpacing(10);
+    cg->addWidget(makeField(L("Width", "너비"), width, 118));
+    auto* lockBtn = new QToolButton;
+    lockBtn->setObjectName("AspectLock");
+    lockBtn->setIcon(Icons::icon("unlock"));
+    lockBtn->setIconSize(QSize(Ui::iconMd, Ui::iconMd));
+    lockBtn->setCheckable(true);
+    lockBtn->setFixedSize(Ui::controlMd, Ui::controlMd);
+    lockBtn->setCursor(Qt::PointingHandCursor);
+    lockBtn->setToolTip(L("Lock aspect ratio", "종횡비 고정"));
+    auto* lockHolder = new QWidget;
+    auto* lv = new QVBoxLayout(lockHolder);
+    lv->setContentsMargins(0, 0, 0, 0);
+    lv->setSpacing(0);
+    lv->addSpacing(20);
+    lv->addWidget(lockBtn);
+    cg->addWidget(lockHolder);
+    cg->addWidget(makeField(L("Height", "높이"), height, 118));
+    auto* vsep = new QFrame;
+    vsep->setObjectName("NPVerticalDivider");
+    vsep->setFrameShape(QFrame::VLine);
+    vsep->setFixedWidth(1);
+    vsep->setFixedHeight(44);
+    cg->addWidget(vsep, 0, Qt::AlignVCenter);
+    cg->addWidget(makeField(L("Frame rate", "프레임 레이트"), frames, 118));
+    cg->addWidget(makeField(L("Video Length", "영상 길이"), videoLength, 134));
+    cg->addStretch(1);
+    customCardLayout->addWidget(customGroup);
+
+    auto* canvasColor = new QToolButton;
+    canvasColor->setObjectName("CanvasColor");
+    canvasColor->setFixedSize(78, 30);
+    canvasColor->setCursor(Qt::PointingHandCursor);
+    QColor canvasColorValue = Qt::white;
+    auto setColorIcon = [canvasColor](const QColor& c) {
+        QPixmap pm(44, 16);
+        pm.fill(Qt::transparent);
+        QPainter p(&pm);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        p.setPen(QPen(QColor(120, 120, 120, 180), 1));
+        p.setBrush(c);
+        p.drawRoundedRect(QRectF(0.5, 0.5, 43, 15), 3, 3);
+        p.end();
+        canvasColor->setIcon(QIcon(pm));
+        canvasColor->setIconSize(QSize(44, 16));
+    };
+    setColorIcon(Qt::white);
+    auto* bgIcon = new QLabel;
+    bgIcon->setPixmap(Icons::icon("image").pixmap(18, 18));
+    auto* bgRow = new QHBoxLayout;
+    bgRow->setContentsMargins(0, 2, 0, 0);
+    bgRow->setSpacing(8);
+    bgRow->addWidget(bgIcon);
+    auto* bgLabel = new QLabel(L("Background", "배경"));
+    bgLabel->setObjectName("FormKey");
+    bgLabel->setFixedWidth(88);
+    bgRow->addWidget(bgLabel);
+    bgRow->addWidget(canvasColor);
+    bgRow->addStretch(1);
+    customCardLayout->addLayout(bgRow);
+
+    cv->addWidget(customCard);
+    cv->addStretch(1);
+
+    connect(canvasColor, &QToolButton::clicked, this, [canvasColor, setColorIcon, &canvasColorValue] {
+        QColorDialog dlg(canvasColorValue, canvasColor);
+        dlg.setWindowTitle(L("Canvas Color", "캔버스 색상"));
+        dlg.setStyleSheet(QStringLiteral("QColorDialog { background: palette(base); }"
+                                         "QColorDialog QLabel, QColorDialog QCheckBox { background: transparent; }"));
+        if (dlg.exec() != QDialog::Accepted) return;
+        const QColor c = dlg.selectedColor();
+        if (!c.isValid()) return;
+        canvasColorValue = c;
+        setColorIcon(c);
+    });
+
+    auto syncResolution = [width, height, presetButtons, kPresets] {
+        for (auto* b : presetButtons) {
+            const int i = b->property("presetIndex").toInt();
+            const bool on = b->isChecked() && width->value() == kPresets[i].w && height->value() == kPresets[i].h;
+            QSignalBlocker block(b);
+            b->setChecked(on);
+        }
+    };
+    for (auto* b : presetButtons) {
+        connect(b, &QPushButton::clicked, this, [b, width, height, presetButtons, syncResolution, &aspect, kPresets] {
+            const int i = b->property("presetIndex").toInt();
+            if (i < 0 || i >= kPresets.size()) return;
+            const QSignalBlocker bw(width);
+            const QSignalBlocker bh(height);
+            width->setValue(kPresets[i].w);
+            height->setValue(kPresets[i].h);
+            aspect = double(kPresets[i].w) / double(kPresets[i].h);
+            for (auto* other : presetButtons) other->setChecked(other == b);
+            syncResolution();
+        });
+    }
+    connect(width, QOverload<int>::of(&QSpinBox::valueChanged), this, [&](int v) {
+        if (lockBtn->isChecked()) {
+            const QSignalBlocker bh(height);
+            height->setValue(qMax(16, int(v / aspect + 0.5)));
+        }
+        syncResolution();
+    });
+    connect(height, QOverload<int>::of(&QSpinBox::valueChanged), this, [&](int) { syncResolution(); });
+    connect(lockBtn, &QToolButton::toggled, this, [lockBtn](bool on) {
+        lockBtn->setIcon(Icons::icon(on ? "lock" : "unlock"));
+    });
+    presetButtons.first()->setChecked(true);
+    syncResolution();
+
+    // ---- Page 2: 3D Animation Scene (Official 3D Viewport plugin) ----
+    auto* scene3d = new QWidget;
+    scene3d->setObjectName("Scene3DOptions");
+    scene3d->setAttribute(Qt::WA_StyledBackground);
+    auto* s3v = new QVBoxLayout(scene3d);
+    s3v->setContentsMargins(0, 0, 0, 0);
+    s3v->setSpacing(10);
+
+    auto [modelCard, modelCardLayout] = makeCard(L("3D Scene / Model File (Optional)", "3D 씬 / 모델 파일 (선택 사항)"));
+    auto* modelPathEdit = new QLineEdit;
+    modelPathEdit->setObjectName("Scene3DPath");
+    modelPathEdit->setPlaceholderText(L("Select a .fbx, .obj, .usd/.usda/.usdz, .abc, or .stl file (or start with a sample primitive)",
+                                        ".fbx, .obj, .usd/.usda/.usdz, .abc, .stl 파일 선택 (비워두면 기본 샘플 메시로 시작)"));
+    modelPathEdit->setFixedHeight(Ui::controlMd);
+    auto* browse3dBtn = new QPushButton(L("Browse…", "찾아보기…"));
+    browse3dBtn->setObjectName("Scene3DBrowse");
+    browse3dBtn->setIcon(Icons::icon("folder"));
+    browse3dBtn->setFixedHeight(Ui::controlMd);
+    browse3dBtn->setCursor(Qt::PointingHandCursor);
+    auto* pathRow = new QHBoxLayout;
+    pathRow->setContentsMargins(0, 0, 0, 0);
+    pathRow->setSpacing(8);
+    pathRow->addWidget(modelPathEdit, 1);
+    pathRow->addWidget(browse3dBtn);
+    modelCardLayout->addLayout(pathRow);
+
+    auto* pillRow = new QHBoxLayout;
+    pillRow->setContentsMargins(0, 0, 0, 0);
+    pillRow->setSpacing(6);
+    auto* fmtCaption = new QLabel(L("Supported:", "지원 포맷:"));
+    fmtCaption->setObjectName("Muted");
+    pillRow->addWidget(fmtCaption);
+    for (const char* fmt : { "FBX", "OBJ", "USD / USDA / USDZ", "ABC (Ogawa)", "STL" }) {
+        auto* pill = new QLabel(QString::fromLatin1(fmt));
+        pill->setObjectName("FormatPill");
+        pillRow->addWidget(pill);
+    }
+    pillRow->addStretch(1);
+    modelCardLayout->addLayout(pillRow);
+    s3v->addWidget(modelCard);
+
+
+    auto [vpCard, vpCardLayout] = makeCard(L("Viewport & Scene Settings", "뷰포트 및 씬 설정"));
+    auto* shadingCombo = new QComboBox;
+    shadingCombo->setObjectName("Scene3DShading");
+    shadingCombo->addItem(L("Smooth Shaded (5)", "부드러운 쉐이딩 (5)"));
+    shadingCombo->addItem(L("Wireframe on Shaded (6)", "와이어프레임 + 쉐이딩 (6)"));
+    shadingCombo->addItem(L("Wireframe (4)", "와이어프레임 (4)"));
+    auto* sampleCombo = new QComboBox;
+    sampleCombo->setObjectName("Scene3DSample");
+    sampleCombo->addItem(L("Studio Cube", "스튜디오 큐브"));
+    sampleCombo->addItem(L("Studio Sphere", "스튜디오 구"));
+    sampleCombo->addItem(L("Studio Torus", "스튜디오 토러스"));
+    auto* fps3d = new QSpinBox;
+    fps3d->setObjectName("Scene3DFps");
+    fps3d->setRange(1, 240);
+    fps3d->setValue(24);
+    fps3d->setSuffix(L(" fps", " fps"));
+    auto* grid3dCheck = new QCheckBox(L("Show ground reference grid", "바닥 참조 그리드 표시"));
+    grid3dCheck->setObjectName("Scene3DGrid");
+    grid3dCheck->setChecked(true);
+
+    auto* vpRow = new QHBoxLayout;
+    vpRow->setContentsMargins(0, 0, 0, 0);
+    vpRow->setSpacing(12);
+    vpRow->addWidget(makeField(L("Default Shading", "기본 쉐이딩"), shadingCombo, 210));
+    vpRow->addWidget(makeField(L("Starter Primitive", "기본 샘플 메시"), sampleCombo, 175));
+    vpRow->addWidget(makeField(L("Frame rate", "프레임 레이트"), fps3d, 118));
+    vpRow->addStretch(1);
+    vpCardLayout->addLayout(vpRow);
+    vpCardLayout->addWidget(grid3dCheck);
+    s3v->addWidget(vpCard);
+
+    auto* mayaHint = new QLabel(L(
+        "Maya-compatible Viewport Navigation:  Alt + LMB Drag (Tumble/Orbit)  ·  Alt + MMB Drag (Track/Pan)  ·  Alt + RMB Drag / Wheel (Dolly/Zoom)  ·  F (Frame)",
+        "Maya 동일 뷰포트 조작:  Alt + 좌클릭 드래그 (회전)  ·  Alt + 중클릭 드래그 (이동)  ·  Alt + 우클릭 / 휠 (줌)  ·  F (포커스)"));
+    mayaHint->setObjectName("MayaNavHint");
+    mayaHint->setWordWrap(true);
+    s3v->addWidget(mayaHint);
+    s3v->addStretch(1);
+
+    auto updateDialogTitle = [titleLabel, subtitleLabel, titleIcon](int type) {
+        if (type == 2) {
+            titleIcon->setPixmap(Icons::icon(QStringLiteral("box")).pixmap(24, 24));
+            titleLabel->setText(L("3D Animation Scene", "3D 애니메이션 씬"));
+            subtitleLabel->setText(L("Inspect and review 3D models (FBX, OBJ, USD, Alembic) with Maya viewport navigation.",
+                                     "Maya 조작 방식의 3D 뷰포트에서 FBX, OBJ, USD, Alembic 3D 모델을 불러와 검토합니다."));
+        } else if (type == 1) {
+            titleIcon->setPixmap(Icons::icon(QStringLiteral("brush")).pixmap(24, 24));
+            titleLabel->setText(L("2D Animation Canvas", "2D 애니메이션 캔버스"));
+            subtitleLabel->setText(L("Create a blank frame-by-frame drawing canvas with custom resolution and FPS.",
+                                     "사용자 지정 해상도와 FPS로 프레임 단위 2D 드로잉 캔버스를 만듭니다."));
+        } else {
+            titleIcon->setPixmap(Icons::icon(QStringLiteral("project-video")).pixmap(24, 24));
+            titleLabel->setText(L("Video Review", "비디오 리뷰"));
+            subtitleLabel->setText(L("Start a clean review session for local videos, image sequences, or downloaded clips.",
+                                     "로컬 영상, 이미지 시퀀스 또는 다운로드 클립을 검토할 새 세션을 시작합니다."));
+        }
+    };
+    updateDialogTitle(typeValue);
+
+    // ---- Page 0: Video Review (yt-dlp link optional + clean blank session info) ----
+    QProcess infoProc(&dialog);
+    QProcess dlProc(&dialog);
+    QNetworkAccessManager net(&dialog);
+    QPointer<QNetworkReply> thumbReply;  // the reply deletes itself when it finishes
+    QTimer infoDebounce(&dialog);
+    infoDebounce.setSingleShot(true);
+    infoDebounce.setInterval(500);
+    QByteArray dlBuffer;
+    QString videoFile;
+    bool downloading = false;
+    bool downloadCancelled = false;
+
+    auto* videoPage = new QWidget;
+    auto* videoPageLayout = new QVBoxLayout(videoPage);
+    videoPageLayout->setContentsMargins(0, 0, 0, 0);
+    videoPageLayout->setSpacing(10);
+
+    auto* videoSection = new QWidget;
+    videoSection->setObjectName("SettingsCard");
+    videoSection->setAttribute(Qt::WA_StyledBackground);
+    auto* vl = new QVBoxLayout(videoSection);
+    vl->setContentsMargins(14, 12, 14, 12);
+    vl->setSpacing(10);
+    auto* videoHeading = new QHBoxLayout;
+    videoHeading->setContentsMargins(0, 0, 0, 0);
+    videoHeading->setSpacing(6);
+    auto* viIcon = new QLabel;
+    viIcon->setPixmap(Icons::icon("link").pixmap(Ui::iconSm, Ui::iconSm));
+    videoHeading->addWidget(viIcon);
+    auto* viTitle = new QLabel(L("Import from Video Link (Optional)", "영상 링크에서 가져오기 (선택 사항)"));
+    viTitle->setObjectName("SectionHeading");
+    videoHeading->addWidget(viTitle);
+    videoHeading->addStretch(1);
+    vl->addLayout(videoHeading);
+
+    auto* urlEdit = new QLineEdit;
+    urlEdit->setObjectName("DownloaderUrl");
+    urlEdit->setPlaceholderText(L("YouTube, bilibili, or another yt-dlp link (optional)", "YouTube, bilibili 또는 yt-dlp 지원 링크 (선택 사항)"));
+    urlEdit->setFixedHeight(Ui::controlMd);
+    urlEdit->addAction(Icons::icon("link"), QLineEdit::LeadingPosition);
+    auto* refreshInfo = new QToolButton;
+    refreshInfo->setObjectName("RefreshInfo");
+    refreshInfo->setIcon(Icons::icon("refresh"));
+    refreshInfo->setIconSize(QSize(Ui::iconMd, Ui::iconMd));
+    refreshInfo->setToolTip(L("Refresh video information", "영상 정보 새로고침"));
+    refreshInfo->setFixedSize(Ui::controlMd, Ui::controlMd);
+    auto* urlRow = new QHBoxLayout;
+    urlRow->setContentsMargins(0, 0, 0, 0);
+    urlRow->setSpacing(6);
+    urlRow->addWidget(urlEdit, 1);
+    urlRow->addWidget(refreshInfo);
+    vl->addLayout(urlRow);
+
+    auto* thumb = new QLabel;
+    thumb->setObjectName("ExportPreview");
+    thumb->setFixedSize(112, 63);
+    thumb->setAlignment(Qt::AlignCenter);
+    thumb->setPixmap(Icons::icon("thumbnail").pixmap(32, 32));
+    auto* videoTitle = new QLabel(L("Paste a link to inspect the video", "링크를 붙여넣으면 영상 정보를 표시합니다"));
+    videoTitle->setObjectName("VideoTitle");
+    videoTitle->setWordWrap(true);
+    auto* videoDetails = new QLabel;
+    videoDetails->setObjectName("Muted");
+    videoDetails->setWordWrap(true);
+    auto* previewText = new QVBoxLayout;
+    previewText->setContentsMargins(0, 0, 0, 0);
+    previewText->setSpacing(4);
+    previewText->addWidget(videoTitle);
+    previewText->addWidget(videoDetails);
+    previewText->addStretch(1);
+    auto* previewRow = new QHBoxLayout;
+    previewRow->setContentsMargins(0, 0, 0, 0);
+    previewRow->setSpacing(12);
+    previewRow->addWidget(thumb, 0, Qt::AlignTop);
+    previewRow->addLayout(previewText, 1);
+    vl->addLayout(previewRow);
+
+    auto* videoStatusIcon = new QLabel;
+    videoStatusIcon->setPixmap(Icons::icon("download-progress").pixmap(16, 16));
+    auto* videoStatus = new QLabel(L("Ready", "준비됨"));
+    videoStatus->setObjectName("Muted");
+    videoStatus->setWordWrap(true);
+    auto setVideoStatus = [videoStatusIcon, videoStatus](const QString& icon, const QString& text) {
+        videoStatusIcon->setPixmap(Icons::icon(icon).pixmap(16, 16));
+        videoStatus->setText(text);
+    };
+    auto* downloadBtn = new QPushButton(L("Download", "다운로드"));
+    downloadBtn->setObjectName("Primary");
+    downloadBtn->setIcon(QIcon(Icons::pixmap("download", Pal::window, Ui::iconMd)));
+    downloadBtn->setIconSize(QSize(Ui::iconMd, Ui::iconMd));
+    downloadBtn->setMinimumSize(120, Ui::controlMd);
+    auto* videoStatusRow = new QHBoxLayout;
+    videoStatusRow->setContentsMargins(0, 0, 0, 0);
+    videoStatusRow->setSpacing(6);
+    videoStatusRow->addWidget(videoStatusIcon);
+    videoStatusRow->addWidget(videoStatus, 1);
+    videoStatusRow->addWidget(downloadBtn);
+    vl->addLayout(videoStatusRow);
+
+    videoSection->setVisible(haveDownloader);
+    videoPageLayout->addWidget(videoSection);
+
+    auto [blankHintCard, blankHintLayout] = makeCard(L("Quick Start", "빠른 시작"));
+    auto* blankHint = new QLabel(L(
+        "Click Create to open an empty video review session, then drag and drop local video files (MP4, MOV, MKV, AVI, WebM) or image sequences directly into the viewport.",
+        "만들기를 클릭해 빈 비디오 리뷰 세션을 연 뒤, 로컬 동영상(MP4, MOV, MKV, AVI, WebM)이나 이미지 시퀀스를 뷰포트로 드래그해 바로 시작할 수 있습니다."));
+    blankHint->setObjectName("Muted");
+    blankHint->setWordWrap(true);
+    blankHintLayout->addWidget(blankHint);
+    videoPageLayout->addWidget(blankHintCard);
+    videoPageLayout->addStretch(1);
+
+    stack->addWidget(videoPage);  // index 0
+    stack->addWidget(canvas);     // index 1
+    stack->addWidget(scene3d);    // index 2
+    stack->setCurrentIndex(typeValue);
+    if (auto* initial = typeGroup->button(typeValue)) initial->setChecked(true);
+
+    // Naming follows the project type until the user types their own.
+    bool nameTouched = false;
+    connect(name, &QLineEdit::textEdited, this, [&nameTouched] { nameTouched = true; });
+    browse3dBtn->disconnect();
+    connect(browse3dBtn, &QPushButton::clicked, &dialog, [&dialog, modelPathEdit, name, &nameTouched] {
+        const QString file = QFileDialog::getOpenFileName(&dialog, L("Select 3D Model", "3D 모델 선택"), QString(), Mesh3D::fileDialogFilter());
+        if (file.isEmpty()) return;
+        modelPathEdit->setText(file);
+        if (!nameTouched) name->setText(QFileInfo(file).completeBaseName());
+    });
+    connect(typeGroup, QOverload<QAbstractButton*>::of(&QButtonGroup::buttonClicked), this, [&](QAbstractButton* b) {
+        typeValue = typeGroup->id(b);
+        stack->setCurrentIndex(typeValue);
+        updateDialogTitle(typeValue);
+        if (!nameTouched) {
+            if (typeValue == 2) name->setText(L("3D Scene 1", "3D 씬 1"));
+            else if (typeValue == 1) name->setText(L("Canvas 1", "캔버스 1"));
+            else name->setText(L("Session 1", "세션 1"));
+        }
+    });
+
+    // Info lookup: yt-dlp --dump-single-json.
+    auto runInfoLookup = [&] {
+        const QString url = urlEdit->text().trimmed();
+        videoTitle->setText(L("Paste a link to inspect the video", "링크를 붙여넣으면 영상 정보를 표시합니다"));
+        videoDetails->clear();
+        thumb->setPixmap(Icons::icon("thumbnail").pixmap(32, 32));
+        if (!SecurityHelpers::isSafeDownloadUrl(url)) {
+            setVideoStatus("download-progress", L("Ready", "준비됨"));
+            return;
+        }
+        if (infoProc.state() != QProcess::NotRunning) infoProc.kill();
+        setVideoStatus("download-progress", L("Checking video link…", "영상 링크 확인 중…"));
+        QStringList args{QStringLiteral("--ignore-config"), QStringLiteral("--no-warnings"), QStringLiteral("--no-colors"),
+                         QStringLiteral("--no-playlist"), QStringLiteral("--skip-download"), QStringLiteral("--dump-single-json")};
+        args << url;
+        infoProc.setProgram(ytDlpPath());
+        infoProc.setArguments(args);
+        infoProc.start();
+    };
+    connect(refreshInfo, &QToolButton::clicked, this, [runInfoLookup] { runInfoLookup(); });
+    connect(urlEdit, &QLineEdit::textEdited, this, [&, runInfoLookup] {
+        videoFile.clear();  // a new link invalidates any downloaded file
+        downloadBtn->setEnabled(true);
+        infoDebounce.start();
+    });
+    connect(&infoDebounce, &QTimer::timeout, this, [runInfoLookup] { runInfoLookup(); });
+
+    connect(&infoProc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), &dialog,
+            [&, runInfoLookup](int code, QProcess::ExitStatus status) {
+        if (status != QProcess::NormalExit || code != 0) {
+            setVideoStatus("error", L("Video information unavailable", "영상 정보를 불러올 수 없음"));
+            return;
+        }
+        const QByteArray json = infoProc.readAllStandardOutput();
+        QJsonParseError parseError{};
+        const QJsonDocument doc = QJsonDocument::fromJson(json, &parseError);
+        if (parseError.error != QJsonParseError::NoError || !doc.isObject()) {
+            setVideoStatus("error", L("Video information unavailable", "영상 정보를 불러올 수 없음"));
+            return;
+        }
+        const QJsonObject video = doc.object();
+        const QString title = video.value(QStringLiteral("title")).toString();
+        videoTitle->setText(title.isEmpty() ? L("Video information", "영상 정보") : title);
+        QStringList details;
+        const int w = video.value(QStringLiteral("width")).toInt();
+        const int h = video.value(QStringLiteral("height")).toInt();
+        if (w > 0 && h > 0) details << QStringLiteral("%1 × %2").arg(w).arg(h);
+        const double videoFps = video.value(QStringLiteral("fps")).toDouble();
+        if (videoFps > 0) details << L("%1 FPS", "%1 FPS").arg(QString::number(videoFps, 'f', videoFps == int(videoFps) ? 0 : 2));
+        const QString duration = video.value(QStringLiteral("duration_string")).toString();
+        if (!duration.isEmpty()) details << duration;
+        const QString uploader = video.value(QStringLiteral("uploader")).toString();
+        if (!uploader.isEmpty()) details << uploader;
+        videoDetails->setText(details.join(QStringLiteral("  ·  ")));
+        setVideoStatus("download-progress", L("Ready", "준비됨"));
+        if (!nameTouched && !title.isEmpty()) name->setText(title);
+        // Thumbnail: prefer the poster image.
+        QString thumbUrl = video.value(QStringLiteral("thumbnail")).toString();
+        if (thumbUrl.isEmpty()) {
+            for (const QJsonValue& value : video.value(QStringLiteral("thumbnails")).toArray()) {
+                const QString candidate = value.toObject().value(QStringLiteral("url")).toString();
+                if (!candidate.isEmpty()) thumbUrl = candidate;
+            }
+        }
+        if (thumbReply) {
+            thumbReply->abort();
+            thumbReply = nullptr;
+        }
+        // The thumbnail URL comes from the video's metadata: untrusted (EX-1 / SSRF). getUntrusted
+        // refuses private/loopback/metadata targets, also after redirects, and caps the size.
+        QNetworkReply* reply = thumbUrl.isEmpty()
+            ? nullptr
+            : SecurityHelpers::getUntrusted(net, thumbUrl, SecurityHelpers::kMaxUntrustedImageBytes);
+        if (reply) {
+            thumbReply = reply;
+            connect(reply, &QNetworkReply::finished, &dialog, [reply, thumb] {
+                const QByteArray data = reply->readAll();
+                const bool ok = reply->error() == QNetworkReply::NoError && data.size() <= SecurityHelpers::kMaxUntrustedImageBytes;
+                reply->deleteLater();
+                QPixmap pm;
+                if (ok && pm.loadFromData(data)) {
+                    thumb->setText(QString());
+                    thumb->setPixmap(pm.scaled(thumb->size(), Qt::KeepAspectRatio, Qt::SmoothTransformation));
+                }
+            });
+        }
+        Q_UNUSED(runInfoLookup);
+    });
+
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-    buttons->button(QDialogButtonBox::Ok)->setText(L("Create", "만들기"));
-    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
-    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-    layout->addWidget(buttons);
+    buttons->setObjectName("DialogButtons");
+    auto* okBtn = buttons->button(QDialogButtonBox::Ok);
+    okBtn->setText(L("Create", "만들기"));
+    okBtn->setObjectName("CreateButton");
+    okBtn->setFixedSize(120, 36);
+    auto* cancelBtn = buttons->button(QDialogButtonBox::Cancel);
+    cancelBtn->setText(L("Cancel", "취소"));
+    cancelBtn->setObjectName("CancelButton");
+    cancelBtn->setFixedSize(96, 36);
+    footerLayout->addWidget(buttons);
+
+    // Download: yt-dlp with progress; when thenAccept is true the dialog accepts afterwards.
+    auto runDownload = [&](bool thenAccept) {
+        const QString rawUrl = urlEdit->text().trimmed();
+        if (!SecurityHelpers::isSafeDownloadUrl(rawUrl)) {
+            downloading = false;
+            okBtn->setEnabled(true);
+            downloadBtn->setEnabled(true);
+            setVideoStatus("error", L("Enter a valid http or https video link.", "올바른 http 또는 https 영상 링크를 입력하세요."));
+            return;
+        }
+        downloading = true;
+        downloadCancelled = false;
+        okBtn->setEnabled(false);
+        downloadBtn->setEnabled(false);
+        dlBuffer.clear();
+        setVideoStatus("download-progress", L("Downloading…", "다운로드 중…"));
+        const QString dir = QStandardPaths::writableLocation(QStandardPaths::MoviesLocation);
+        QDir().mkpath(dir);
+        QStringList args{QStringLiteral("--ignore-config"), QStringLiteral("--encoding"), QStringLiteral("UTF-8"),
+                         QStringLiteral("--newline"), QStringLiteral("--no-playlist"), QStringLiteral("--progress"),
+                         QStringLiteral("--progress-delta"), QStringLiteral("1"), QStringLiteral("--progress-template"),
+                         QStringLiteral("download:CHARONOS_PROGRESS:%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s"),
+                         QStringLiteral("-f"), QStringLiteral("bv*+ba/best"), QStringLiteral("--merge-output-format"),
+                         QStringLiteral("mp4/mkv"), QStringLiteral("--print"),
+                         QStringLiteral("after_move:CHARONOS_FILE:%(filepath)s"), QStringLiteral("-o"),
+                         QDir(dir).filePath(QStringLiteral("%(title).200B [%(id)s].%(ext)s"))};
+        const QString appFfmpeg = QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("ffmpeg.exe"));
+        if (QFileInfo::exists(appFfmpeg)) {
+            args << QStringLiteral("--ffmpeg-location") << appFfmpeg;
+        } else {
+            const QString systemFfmpeg = QStandardPaths::findExecutable(QStringLiteral("ffmpeg"));
+            if (!systemFfmpeg.isEmpty()) args << QStringLiteral("--ffmpeg-location") << systemFfmpeg;
+        }
+        args << rawUrl;
+        dlProc.setProgram(ytDlpPath());
+        dlProc.setArguments(args);
+        dlProc.setWorkingDirectory(dir);
+        QEventLoop loop(&dialog);
+        connect(&dlProc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), &loop, [&](int code, QProcess::ExitStatus status) {
+            dlBuffer += dlProc.readAllStandardOutput();
+            for (const QByteArray& line : dlBuffer.split('\n')) {
+                const QByteArray trimmed = line.trimmed();
+                if (trimmed.startsWith("CHARONOS_FILE:"))
+                    videoFile = QString::fromUtf8(trimmed.mid(14)).trimmed();
+            }
+            dlBuffer.clear();
+            const bool ok = status == QProcess::NormalExit && code == 0 && !videoFile.isEmpty() && QFileInfo::exists(videoFile);
+            downloading = false;
+            okBtn->setEnabled(true);
+            downloadBtn->setEnabled(true);
+            if (downloadCancelled) {
+                setVideoStatus("download-progress", L("Ready", "준비됨"));
+            } else if (ok) {
+                setVideoStatus("check", L("Download complete: %1", "다운로드 완료: %1").arg(QFileInfo(videoFile).fileName()));
+            } else {
+                videoFile.clear();
+                setVideoStatus("error", L("Download failed. Check that the link is accessible.", "다운로드에 실패했습니다. 링크에 접근할 수 있는지 확인하세요."));
+            }
+            loop.quit();
+        });
+        dlProc.start();
+        if (!dlProc.waitForStarted(3000)) {
+            downloading = false;
+            okBtn->setEnabled(true);
+            downloadBtn->setEnabled(true);
+            setVideoStatus("error", L("Could not start yt-dlp: %1", "yt-dlp를 실행하지 못했습니다: %1").arg(dlProc.errorString()));
+            return;
+        }
+        loop.exec();
+        if (thenAccept && !downloadCancelled && !videoFile.isEmpty()) dialog.accept();
+    };
+    connect(&dlProc, &QProcess::readyReadStandardOutput, this, [&] {
+        dlBuffer += dlProc.readAllStandardOutput();
+        while (true) {
+            const int end = dlBuffer.indexOf('\n');
+            if (end < 0) break;
+            const QByteArray line = dlBuffer.left(end).trimmed();
+            dlBuffer.remove(0, end + 1);
+            if (line.startsWith("CHARONOS_FILE:")) {
+                videoFile = QString::fromUtf8(line.mid(14)).trimmed();
+                continue;
+            }
+            if (!line.startsWith("CHARONOS_PROGRESS:")) continue;
+            const QList<QByteArray> parts = line.mid(18).split('|');
+            QString text = L("Downloading", "다운로드 중");
+            if (!parts.isEmpty() && !parts[0].isEmpty()) text += QStringLiteral(" · %1").arg(QString::fromUtf8(parts[0]));
+            if (parts.size() > 1 && !parts[1].isEmpty()) text += QStringLiteral(" · %1").arg(QString::fromUtf8(parts[1]));
+            if (parts.size() > 2 && !parts[2].isEmpty()) text += QStringLiteral(" · ETA %1").arg(QString::fromUtf8(parts[2]));
+            setVideoStatus("download-progress", text);
+        }
+    });
+    connect(downloadBtn, &QPushButton::clicked, this, [&] { runDownload(false); });
+    connect(okBtn, &QPushButton::clicked, &dialog, [&] {
+        if (downloading) return;
+        const bool hasUrl = typeValue == 0 && SecurityHelpers::isSafeDownloadUrl(urlEdit->text().trimmed());
+        if (hasUrl && videoFile.isEmpty() && haveDownloader) runDownload(true);
+        else dialog.accept();
+    });
+    connect(cancelBtn, &QPushButton::clicked, &dialog, [&] {
+        if (downloading) {
+            downloadCancelled = true;
+            dlProc.kill();
+        } else {
+            dialog.reject();
+        }
+    });
+
+    dialog.setFixedSize(980, 620);
+    if (animation) animTypeBtn->setFocus();
     // Cancellation leaves the current project and playback untouched.
     if (dialog.exec() != QDialog::Accepted) return;
     if (!maybeSave()) return;
     stopPlayback();
     if (m_trackJob) m_trackJob->cancel = true;
+    setCompareMode(CompareMode::Off);  // flush the outgoing project's canvas before replacing it
     m_media.clear();
     m_audioClips.clear();
     m_timingInfo.clear();
     m_project = Project();
-    m_project.timeline.name = name->text().trimmed().isEmpty() ? L("Untitled", "제목 없음") : name->text().trimmed();
+    m_project.timeline.name = name->text().trimmed().isEmpty()
+                                  ? (typeValue == 2 ? L("3D Scene 1", "3D 씬 1")
+                                     : typeValue == 1 ? L("Canvas 1", "캔버스 1")
+                                                      : L("Session 1", "세션 1"))
+                                  : name->text().trimmed();
+    m_project.ensureSession();  // wrap into a session so Project View shows SESSIONS
+    m_layerFocusId = m_project.session().effectiveActiveId();
+    invalidateLayerThumbs();
     m_projectPath.clear();
     m_soloId.clear();
+    m_activeModel3dId.clear();
     m_compareId.clear();
     m_pending.reset();
-    m_shownKey.clear(); m_shownCompareKey.clear(); m_lastSourceId.clear();
-    m_current = 0; m_selectedTrackId.clear(); m_compareAutoSolo = false;
-    m_noteSource.clear(); m_noteFrame = -1; m_noteDirty = false; m_graphSignature.clear(); m_onionVideoFrames.clear();
+    m_shownKey.clear();
+    m_shownCompareKey.clear();
+    m_lastSourceId.clear();
+    m_current = 0;
+    m_selectedTrackId.clear();
+    m_compareAutoSolo = false;
+    m_noteSource.clear();
+    m_noteFrame = -1;
+    m_noteDirty = false;
+    m_graphSignature.clear();
+    m_onionVideoFrames.clear();
     if (m_editor) m_editor->clearThumbnails();
-    setCompareMode(CompareMode::Off);
     m_undo.clear();
     m_redo.clear();
     m_view->clearFrame();
@@ -2004,8 +3663,555 @@ void MainWindow::showNewProjectDialog(bool animation)
     refreshClipList();
     rebuildSequence();
     setDirty(false);
-    if (type->currentIndex() == 1)
-        createCanvas(m_project.timeline.name, QSize(width->value(), height->value()), frames->value(), fps->value());
+    // A new project starts outside 2D animation mode: the frame strip is only for a soloed Canvas.
+    // setSolo() re-opens it below when the new project really is a 2D animation.
+    if (m_animDock && !isCanvasSolo()) m_animDock->hide();
+    if (typeValue == 2 && m_viewport3dPluginEnabled && m_viewport3d) {
+        m_project.timeline.fps = fps3d->value();
+        setViewport3dActive(true);
+        if (auto* c3d = m_viewport3d->canvas()) {
+            c3d->setShowGrid(grid3dCheck->isChecked());
+            const int sm = shadingCombo->currentIndex();
+            c3d->setShadingMode(sm == 2 ? Viewport3DCanvas::ShadingMode::Wireframe
+                              : sm == 1 ? Viewport3DCanvas::ShadingMode::ShadedWireframe
+                                        : Viewport3DCanvas::ShadingMode::Shaded);
+        }
+        const QString scenePath = modelPathEdit->text().trimmed();
+        if (!scenePath.isEmpty()) {
+            const QString sid = registerModel3DSource(scenePath);
+            if (!sid.isEmpty()) {
+                openModel3DSource(sid);
+            } else {
+                QString err;
+                if (!m_viewport3d->loadModelFile(scenePath, &err, false) && !err.isEmpty())
+                    showToast(err, 4200);
+            }
+        } else {
+            m_viewport3d->loadSamplePrimitive(sampleCombo->currentIndex());
+        }
+    } else {
+        setViewport3dActive(false);
+        if (typeValue == 1)
+            createCanvas(m_project.timeline.name, QSize(width->value(), height->value()), videoLength->value(), frames->value(), canvasColorValue);
+        // A video downloaded here becomes the first source (on the timeline for video review projects).
+        if (!videoFile.isEmpty()) importPaths({videoFile}, typeValue == 0);
+    }
+    // Rebuild every panel from the freshly created project last: createCanvas()/importPaths() may
+    // have re-shown docks, and an already-visible Layers/Animation panel would otherwise keep the
+    // previous project's rows.
+    refreshAllPanels();
+    updateResolutionMenu(currentSourceMediaSize());
+}
+
+void MainWindow::showSettingsDialog()
+{
+    QSettings settings;
+    QDialog dialog(this);
+    dialog.setObjectName("SettingsDialog");
+    dialog.setWindowTitle(L("Settings", "설정"));
+    dialog.setWindowFlag(Qt::MSWindowsFixedSizeDialogHint);
+    auto* layout = new QVBoxLayout(&dialog);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(0);
+
+    auto makeDivider = [] {
+        auto* line = new QFrame;
+        line->setObjectName("SettingsDivider");
+        line->setFixedHeight(1);
+        return line;
+    };
+    auto makeCard = [](const QString& headingText) {
+        auto* card = new QFrame;
+        card->setObjectName("SettingsCard");
+        auto* v = new QVBoxLayout(card);
+        v->setContentsMargins(Ui::space4, Ui::space3 + 2, Ui::space4, Ui::space3 + 2);
+        v->setSpacing(Ui::space2 + 2);
+        if (!headingText.isEmpty()) {
+            auto* lab = new QLabel(headingText, card);
+            lab->setObjectName("SectionHeading");
+            v->addWidget(lab);
+        }
+        return std::pair{ card, v };
+    };
+    auto makeToggle = [](const QString& text, bool checked, const QString& name) {
+        auto* c = new QCheckBox(text);
+        c->setObjectName(name);
+        c->setChecked(checked);
+        return c;
+    };
+    auto makeActionButton = [](const QString& text, const QString& name, const QString& icon, bool danger = false) {
+        auto* b = new QPushButton(text);
+        b->setObjectName(name);
+        b->setFixedHeight(Ui::controlMd);
+        b->setMinimumWidth(168);
+        b->setCursor(Qt::PointingHandCursor);
+        if (danger) b->setProperty("danger", true);
+        if (!icon.isEmpty()) {
+            b->setIcon(Icons::icon(icon));
+            b->setIconSize(QSize(Ui::iconMd, Ui::iconMd));
+        }
+        return b;
+    };
+    auto makeActionRow = [&](const QString& titleText, const QString& hintText, const QString& buttonText,
+                             const QString& buttonName, const QString& icon, bool danger = false) {
+        auto* holder = new QWidget;
+        auto* row = new QHBoxLayout(holder);
+        row->setContentsMargins(0, 2, 0, 2);
+        row->setSpacing(Ui::space4);
+        auto* textCol = new QVBoxLayout;
+        textCol->setContentsMargins(0, 0, 0, 0);
+        textCol->setSpacing(2);
+        auto* title = new QLabel(titleText, holder);
+        title->setObjectName("PluginRowTitle");
+        textCol->addWidget(title);
+        if (!hintText.isEmpty()) {
+            auto* hint = new QLabel(hintText, holder);
+            hint->setObjectName("SettingsHint");
+            hint->setWordWrap(true);
+            textCol->addWidget(hint);
+        }
+        auto* button = makeActionButton(buttonText, buttonName, icon, danger);
+        row->addLayout(textCol, 1);
+        row->addWidget(button, 0, Qt::AlignVCenter);
+        return std::pair{ holder, button };
+    };
+    auto makeRow = [](const QString& keyText, QWidget* field, QWidget* trailing = nullptr) {
+        auto* row = new QHBoxLayout;
+        row->setContentsMargins(0, 2, 0, 2);
+        row->setSpacing(Ui::space3);
+        auto* key = new QLabel(keyText);
+        key->setObjectName("FormKey");
+        key->setFixedWidth(136);
+        row->addWidget(key, 0, Qt::AlignVCenter);
+        row->addWidget(field, 0, Qt::AlignVCenter);
+        if (trailing) row->addWidget(trailing, 0, Qt::AlignVCenter);
+        row->addStretch(1);
+        auto* holder = new QWidget;
+        holder->setLayout(row);
+        return holder;
+    };
+    auto makePage = [] {
+        auto* scroll = new QScrollArea;
+        scroll->setFrameShape(QFrame::NoFrame);
+        scroll->setWidgetResizable(true);
+        scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        auto* page = new QWidget;
+        auto* v = new QVBoxLayout(page);
+        v->setContentsMargins(0, 0, Ui::space2, Ui::space2);
+        v->setSpacing(Ui::space3);
+        scroll->setWidget(page);
+        return std::pair{ scroll, v };
+    };
+
+    auto* body = new QWidget;
+    auto* bodyRow = new QHBoxLayout(body);
+    bodyRow->setContentsMargins(0, 0, 0, 0);
+    bodyRow->setSpacing(0);
+
+    auto* sidebar = new QWidget;
+    sidebar->setObjectName("TypeSidebar");
+    sidebar->setAttribute(Qt::WA_StyledBackground);
+    sidebar->setFixedWidth(176);
+    auto* navLayout = new QVBoxLayout(sidebar);
+    navLayout->setContentsMargins(Ui::space3, Ui::space4, Ui::space3, Ui::space4);
+    navLayout->setSpacing(Ui::space1);
+    auto* navGroup = new QButtonGroup(&dialog);
+    navGroup->setExclusive(true);
+    auto makeNav = [&](const QString& text, const QString& icon, int id) {
+        auto* b = new QPushButton;
+        b->setObjectName("SettingsNav");
+        b->setCheckable(true);
+        b->setCursor(Qt::PointingHandCursor);
+        b->setFixedHeight(40);
+        auto* row = new QHBoxLayout(b);
+        row->setContentsMargins(Ui::space3, 0, Ui::space3, 0);
+        row->setSpacing(Ui::space2 + 2);
+        auto* ico = new QLabel;
+        ico->setAttribute(Qt::WA_TransparentForMouseEvents);
+        ico->setPixmap(Icons::icon(icon).pixmap(18, 18));
+        row->addWidget(ico);
+        auto* lab = new QLabel(text);
+        lab->setAttribute(Qt::WA_TransparentForMouseEvents);
+        lab->setObjectName("SettingsNavLabel");
+        row->addWidget(lab);
+        row->addStretch(1);
+        navGroup->addButton(b, id);
+        return b;
+    };
+    auto* generalNav = makeNav(L("General", "일반"), "settings", 0);
+    auto* appearanceNav = makeNav(L("Appearance", "모양"), "palette", 1);
+    auto* playbackNav = makeNav(L("Playback", "재생"), "video", 2);
+    auto* advancedNav = makeNav(L("Advanced", "고급"), "graph", 3);
+    auto* shortcutsNav = makeNav(L("Shortcuts", "단축키"), "keyboard", 4);
+    navLayout->addWidget(generalNav);
+    navLayout->addWidget(appearanceNav);
+    navLayout->addWidget(playbackNav);
+    navLayout->addWidget(advancedNav);
+    navLayout->addWidget(shortcutsNav);
+    navLayout->addStretch(1);
+    bodyRow->addWidget(sidebar);
+
+    auto* right = new QWidget;
+    right->setObjectName("CustomizePanel");
+    right->setAttribute(Qt::WA_StyledBackground);
+    auto* rv = new QVBoxLayout(right);
+    rv->setContentsMargins(Ui::dialogMargin + 4, Ui::space4 + 2, Ui::dialogMargin, Ui::space3);
+    rv->setSpacing(Ui::space3);
+
+    auto* headerCol = new QVBoxLayout;
+    headerCol->setContentsMargins(0, 0, 0, 0);
+    headerCol->setSpacing(2);
+    auto* titleLabel = new QLabel(L("General", "일반"));
+    titleLabel->setObjectName("DialogTitle");
+    auto* subtitleLabel = new QLabel(L("Language, startup behavior and default preferences.", "언어, 시작 동작 및 기본 환경설정을 관리합니다."));
+    subtitleLabel->setObjectName("SettingsSubtitle");
+    headerCol->addWidget(titleLabel);
+    headerCol->addWidget(subtitleLabel);
+    rv->addLayout(headerCol);
+    rv->addWidget(makeDivider());
+
+    auto* stack = new QStackedWidget;
+    rv->addWidget(stack, 1);
+    bodyRow->addWidget(right, 1);
+    layout->addWidget(body, 1);
+
+    auto* footer = new QWidget;
+    footer->setObjectName("DialogFooter");
+    footer->setAttribute(Qt::WA_StyledBackground);
+    footer->setFixedHeight(Ui::dialogFooterHeight);
+    auto* footerLayout = new QHBoxLayout(footer);
+    footerLayout->setContentsMargins(Ui::dialogMargin, 0, Ui::dialogMargin, 0);
+    auto* footerHint = new QLabel(L("Changes are saved automatically.", "변경 사항은 자동으로 저장됩니다."));
+    footerHint->setObjectName("Muted");
+    footerLayout->addWidget(footerHint);
+    footerLayout->addStretch(1);
+    auto* done = new QPushButton(L("Done", "완료"));
+    done->setObjectName("CreateButton");
+    done->setFixedSize(112, 34);
+    done->setCursor(Qt::PointingHandCursor);
+    connect(done, &QPushButton::clicked, &dialog, &QDialog::accept);
+    footerLayout->addWidget(done);
+    layout->addWidget(footer);
+
+    const QString pageTitles[] = { L("General", "일반"), L("Appearance", "모양"), L("Playback", "재생"), L("Advanced", "고급"), L("Shortcuts", "단축키") };
+    const QString pageSubtitles[] = {
+        L("Language, startup behavior and default preferences.", "언어, 시작 동작 및 기본 환경설정을 관리합니다."),
+        L("Viewer overlays, onion skin and analysis grid options.", "뷰어 오버레이, 어니언 스킨 및 분석 그리드 옵션을 설정합니다."),
+        L("Scrubbing, audio playback and export encoding preferences.", "스크러빙, 오디오 재생 및 내보내기 인코딩 설정을 조정합니다."),
+        L("Drawing exposure, hardware decoding, cache budget and AI bridge.", "드로잉 모드, 하드웨어 디코딩, 캐시 메모리 및 AI 연동을 설정합니다."),
+        L("Search, customize and review keyboard shortcuts.", "단축키를 검색하고 원하는 키로 다시 지정합니다.")
+    };
+    connect(navGroup, &QButtonGroup::idClicked, &dialog, [&](int id) {
+        stack->setCurrentIndex(id);
+        titleLabel->setText(pageTitles[id]);
+        subtitleLabel->setText(pageSubtitles[id]);
+    });
+    generalNav->setChecked(true);
+
+    // ---- General ----
+    auto [general, gv] = makePage();
+    {
+        auto [langCard, lv] = makeCard(L("Language", "언어"));
+        auto* language = new QComboBox;
+        language->setObjectName("SettingsLanguage");
+        language->addItem(QStringLiteral("English"), QStringLiteral("en"));
+        language->addItem(QStringLiteral("한국어"), QStringLiteral("ko"));
+        language->addItem(QStringLiteral("日本語"), QStringLiteral("ja"));
+        language->addItem(QStringLiteral("简体中文"), QStringLiteral("zh"));
+        language->setFixedSize(260, Ui::controlMd);
+        language->setCurrentIndex(std::max(0, language->findData(Lang::code(Lang::current()))));
+        lv->addWidget(makeRow(L("Display language", "표시 언어"), language));
+        auto* languageHint = new QLabel(L("Changing the language requires a restart.", "언어를 바꾸려면 다시 시작해야 합니다."));
+        languageHint->setObjectName("SettingsHint");
+        lv->addWidget(languageHint);
+        connect(language, qOverload<int>(&QComboBox::currentIndexChanged), &dialog, [this, &dialog, language](int) {
+            const QString c = language->currentData().toString();
+            if (c == Lang::code(Lang::current())) return;
+            QSettings().setValue("ui/language", c);
+            const Lang::Language target = Lang::fromCode(c);
+            QString title = QStringLiteral("Language");
+            QString msg = QStringLiteral("CHARONOS will switch to English after a restart. Restart now?");
+            if (target == Lang::Korean) {
+                title = QStringLiteral("언어");
+                msg = QStringLiteral("다시 시작하면 한국어로 바뀝니다. 지금 다시 시작할까요?");
+            } else if (target == Lang::Japanese) {
+                title = QStringLiteral("言語");
+                msg = QStringLiteral("再起動後に日本語へ切り替わります。今すぐ再起動しますか？");
+            } else if (target == Lang::Chinese) {
+                title = QStringLiteral("语言");
+                msg = QStringLiteral("重启后将切换为简体中文。是否立即重启？");
+            }
+            if (QMessageBox::question(this, title, msg) != QMessageBox::Yes) return;
+            if (!maybeSave()) return;
+            setDirty(false);
+            dialog.accept();
+            if (Platform::isAndroid()) { close(); return; }
+            QStringList args;
+            if (!m_projectPath.isEmpty()) args << m_projectPath;
+            QProcess::startDetached(QApplication::applicationFilePath(), args);
+            close();
+        });
+        gv->addWidget(langCard);
+    }
+    {
+        auto [startupCard, sv] = makeCard(L("Startup", "시작"));
+        auto* autoUpdate = makeToggle(L("Check for updates at startup", "시작할 때 업데이트 확인"), settings.value("update/autoCheck", true).toBool(), "SettingsAutoUpdate");
+        sv->addWidget(autoUpdate);
+        connect(autoUpdate, &QCheckBox::toggled, &dialog, [](bool on) { QSettings().setValue("update/autoCheck", on); });
+        gv->addWidget(startupCard);
+    }
+    {
+        auto [resetCard, rsv] = makeCard(L("Reset", "초기화"));
+        auto [resetRow, reset] = makeActionRow(
+            L("Factory reset", "초기 상태로 복원"),
+            L("Clear saved preferences and return to first-run defaults. Project files are not deleted.",
+              "저장된 환경설정을 지우고 최초 설정으로 되돌립니다. 프로젝트 파일은 삭제되지 않습니다."),
+            L("Restore default settings...", "기본 설정으로 복원..."),
+            "SettingsFactoryReset", "refresh", true);
+        rsv->addWidget(resetRow);
+        connect(reset, &QPushButton::clicked, &dialog, [this, &dialog] {
+            const QString title = L("Factory Reset", "공장 초기화");
+            const QString message = L("This clears CHARONOS preferences and restores first-run setup. Project files are not deleted. Continue?",
+                                      "CHARONOS 환경설정을 지우고 최초 설정 상태로 되돌립니다. 프로젝트 파일은 삭제되지 않습니다. 계속할까요?");
+            if (QMessageBox::warning(this, title, message, QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Yes) return;
+            if (!maybeSave()) return;
+            if (Platform::isAndroid()) {
+                QSettings().clear();
+                QSettings().sync();
+                setDirty(false);
+                QApplication::quit();
+                return;
+            }
+            QStringList args;
+            if (!m_projectPath.isEmpty()) args << m_projectPath;
+            QSettings().clear();
+            QSettings().sync();
+            setDirty(false);
+            if (!QProcess::startDetached(QApplication::applicationFilePath(), args)) {
+                QMessageBox::warning(this, title, L("Settings were reset, but CHARONOS could not restart. Please start it again manually.",
+                                                    "설정을 초기화했지만 CHARONOS를 다시 시작하지 못했습니다. 직접 다시 실행하세요."));
+                return;
+            }
+            dialog.accept();
+            QApplication::quit();
+        });
+        gv->addWidget(resetCard);
+    }
+    gv->addStretch(1);
+
+    // ---- Appearance ----
+    auto [appearance, av] = makePage();
+    {
+        auto [viewerCard, vv] = makeCard(L("Viewer", "뷰어"));
+        auto* hud = makeToggle(L("Show frame counter overlay (HUD)", "프레임 카운터 표시"), settings.value("view/hud", false).toBool(), "SettingsHud");
+        vv->addWidget(hud);
+        connect(hud, &QCheckBox::toggled, &dialog, [this](bool on) {
+            m_view->setShowHud(on);
+            QSettings().setValue("view/hud", on);
+            if (m_hudAction) m_hudAction->setChecked(on);
+            updateHud();
+        });
+        auto* onion = makeToggle(L("Show onion skin", "어니언 스킨 표시"), settings.value("onion/on", false).toBool(), "SettingsOnion");
+        vv->addWidget(onion);
+        connect(onion, &QCheckBox::toggled, &dialog, [this](bool on) { setOnion(on); });
+        av->addWidget(viewerCard);
+    }
+    {
+        auto [gridCard, grv] = makeCard(L("Analysis grid", "분석 그리드"));
+        auto [gridRow, grid] = makeActionRow(
+            L("Composition & guide overlays", "구도 및 가이드 오버레이"),
+            L("Configure rule-of-thirds, safe frames, aspect guides and overlay opacity.",
+              "삼분할, 세이프 프레임, 비율 가이드 및 오버레이 투명도를 설정합니다."),
+            L("Grid settings...", "그리드 설정..."),
+            "SettingsGrid", "grid");
+        grv->addWidget(gridRow);
+        connect(grid, &QPushButton::clicked, &dialog, [this] { gridSettingsDialog(); });
+        av->addWidget(gridCard);
+    }
+    av->addStretch(1);
+
+    // ---- Playback ----
+    auto [playback, pv] = makePage();
+    {
+        auto [videoCard, vv] = makeCard(L("Video", "비디오"));
+        auto* endless = makeToggle(L("Endless scrubbing", "무한 스크러빙"), settings.value("endlessScrubbing", true).toBool(), "SettingsEndlessScrubbing");
+        vv->addWidget(endless);
+        connect(endless, &QCheckBox::toggled, &dialog, [this](bool on) {
+            m_endlessScrubbing = on;
+            m_view->setEndlessScrubbing(on);
+            m_timeline->setEndlessScrubbing(on);
+            QSettings().setValue("endlessScrubbing", on);
+        });
+        auto* skip = makeToggle(L("Skip frames to keep up", "재생 속도 유지 위해 프레임 건너뛰기"), settings.value("realtimePlayback", false).toBool(), "SettingsSkipFrames");
+        vv->addWidget(skip);
+        connect(skip, &QCheckBox::toggled, &dialog, [this](bool on) {
+            m_realtime = on;
+            QSettings().setValue("realtimePlayback", on);
+            if (m_realtimeAction) m_realtimeAction->setChecked(on);
+        });
+        pv->addWidget(videoCard);
+    }
+    {
+        auto [audioCard, auv] = makeCard(L("Audio", "오디오"));
+        auto* volume = new QSlider(Qt::Horizontal);
+        volume->setObjectName("SettingsVolume");
+        volume->setRange(0, 100);
+        const int volPct = int(std::round(m_volume * 100));
+        volume->setValue(volPct);
+        volume->setFixedWidth(220);
+        auto* volumeValue = new QLabel(QStringLiteral("%1%").arg(volPct));
+        volumeValue->setObjectName("SettingsValue");
+        volumeValue->setFixedWidth(44);
+        volumeValue->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        auv->addWidget(makeRow(L("Volume", "볼륨"), volume, volumeValue));
+        connect(volume, &QSlider::valueChanged, &dialog, [this, volumeValue](int v) {
+            volumeValue->setText(QStringLiteral("%1%").arg(v));
+            setVolume(v / 100.0);
+        });
+        auto* scrub = makeToggle(L("Scrub audio while stepping", "프레임 이동 시 오디오 재생"), settings.value("audio/scrub", true).toBool(), "SettingsAudioScrub");
+        auv->addWidget(scrub);
+        connect(scrub, &QCheckBox::toggled, &dialog, [this](bool on) {
+            m_scrubAudio = on;
+            QSettings().setValue("audio/scrub", on);
+        });
+        pv->addWidget(audioCard);
+    }
+    {
+        auto [exportCard, exv] = makeCard(L("Export encoding", "내보내기 인코딩"));
+        auto* exportCodec = new QComboBox;
+        exportCodec->setObjectName("SettingsExportCodec");
+        exportCodec->addItem(L("Auto (best for this GPU)", "자동 (이 GPU에 최적)"), QStringLiteral("auto"));
+        exportCodec->addItem(QStringLiteral("H.264"), QStringLiteral("h264"));
+        exportCodec->addItem(QStringLiteral("H.265 / HEVC"), QStringLiteral("hevc"));
+        exportCodec->addItem(QStringLiteral("AV1"), QStringLiteral("av1"));
+        exportCodec->setFixedSize(260, Ui::controlMd);
+        exportCodec->setCurrentIndex(std::max(0, exportCodec->findData(settings.value("export/codec", "auto").toString())));
+        exv->addWidget(makeRow(L("Codec", "코덱"), exportCodec));
+        connect(exportCodec, qOverload<int>(&QComboBox::currentIndexChanged), &dialog, [exportCodec](int) {
+            QSettings().setValue("export/codec", exportCodec->currentData().toString());
+        });
+        auto* exportHw = makeToggle(L("Prefer hardware encoding (NVENC / QSV / AMF)", "하드웨어 인코딩 우선 (NVENC / QSV / AMF)"),
+                                    settings.value("export/hw", true).toBool(), "SettingsExportHardware");
+        exv->addWidget(exportHw);
+        connect(exportHw, &QCheckBox::toggled, &dialog, [](bool on) { QSettings().setValue("export/hw", on); });
+        auto* encodingHint = new QLabel(L("Auto tries AV1 → HEVC → H.264, hardware first, then software. The Export window defaults to this choice.",
+                                          "자동은 AV1 → HEVC → H.264 순서로 하드웨어를 먼저, 없으면 소프트웨어를 사용합니다. 내보내기 창의 기본값도 이 설정을 따릅니다."));
+        encodingHint->setObjectName("SettingsHint");
+        encodingHint->setWordWrap(true);
+        exv->addWidget(encodingHint);
+        pv->addWidget(exportCard);
+    }
+    pv->addStretch(1);
+
+    // ---- Advanced ----
+    auto [advanced, adv] = makePage();
+    {
+        auto [editCard, edv] = makeCard(L("Editing", "편집"));
+        auto* drawingMode = makeToggle(L("Drawing mode (one-frame exposure)", "드로잉 모드 (한 프레임 노출)"), settings.value("drawing/mode", false).toBool(), "SettingsDrawingMode");
+        edv->addWidget(drawingMode);
+        connect(drawingMode, &QCheckBox::toggled, &dialog, [this](bool on) {
+            m_drawingMode = on;
+            QSettings().setValue("drawing/mode", on);
+            refreshAnnotations();
+            refreshMarks();
+        });
+        auto* annoAa = makeToggle(L("Smooth annotation edges (anti-aliasing)", "주석 가장자리 부드럽게 (안티에일리어싱)"),
+                                  AnnotationPainter::antialiasing(), "SettingsAnnotationAntialiasing");
+        annoAa->setToolTip(L("Draws strokes, shapes and text without jagged, stair-step edges. Also applies to exported frames.",
+                             "선·도형·글자를 계단 현상 없이 매끄럽게 그립니다. 내보내는 프레임에도 적용됩니다."));
+        edv->addWidget(annoAa);
+        connect(annoAa, &QCheckBox::toggled, &dialog, [this](bool on) {
+            AnnotationPainter::setAntialiasing(on);
+            QSettings().setValue(QStringLiteral("annotations/antialiasing"), on);
+            m_view->update();
+        });
+        auto* penOnly = makeToggle(L("Draw with pen only (fingers pan / zoom)", "펜으로만 그리기 (손가락은 이동 / 확대)"), settings.value("touch/penOnly", true).toBool(), "SettingsPenOnly");
+        penOnly->setVisible(Platform::isAndroid());
+        edv->addWidget(penOnly);
+        connect(penOnly, &QCheckBox::toggled, &dialog, [this](bool on) {
+            m_view->setPenOnlyDrawing(on);
+            QSettings().setValue("touch/penOnly", on);
+        });
+        adv->addWidget(editCard);
+    }
+    {
+        auto [perfCard, pfv] = makeCard(L("Decoding & Memory", "디코딩 및 메모리"));
+        auto* hardware = makeToggle(L("Hardware decoding (NVDEC)", "하드웨어 디코딩 (NVDEC)"), VideoDecoder::hardwareDecodingEnabled(), "SettingsHardwareDecode");
+        hardware->setVisible(!Platform::isAndroid());
+        pfv->addWidget(hardware);
+        connect(hardware, &QCheckBox::toggled, &dialog, [this](bool on) {
+            VideoDecoder::setHardwareDecodingEnabled(on);
+            QSettings().setValue("decode/hardware", on);
+            if (!m_project.sources.isEmpty() &&
+                QMessageBox::question(this, L("Hardware Decoding", "하드웨어 디코딩"),
+                                      L("Reopen the project's media now with the new setting?", "현재 프로젝트의 미디어를 새 설정으로 다시 열까요?")) == QMessageBox::Yes)
+                reloadMedia();
+        });
+        if (!Platform::isAndroid()) pfv->addWidget(makeDivider());
+        auto [cacheRow, cache] = makeActionRow(
+            L("Frame cache memory", "프레임 캐시 메모리"),
+            L("Adjust the RAM budget used for decoded video frames.", "디코딩된 비디오 프레임에 사용할 RAM 용량을 조정합니다."),
+            L("Cache memory...", "캐시 메모리..."),
+            "SettingsCache", "graph");
+        pfv->addWidget(cacheRow);
+        connect(cache, &QPushButton::clicked, &dialog, [this] { changeCacheBudget(); });
+        adv->addWidget(perfCard);
+    }
+#ifndef CHARONOS_LITE
+    {
+        auto [aiCard, aiv] = makeCard(L("AI assistant", "AI 어시스턴트"));
+        auto* mcp = makeToggle(L("Allow AI assistants to connect", "AI 어시스턴트 연결 허용"), settings.value("ai/mcpEnabled", false).toBool(), "SettingsMcp");
+        aiv->addWidget(mcp);
+        auto* mcpHint = new QLabel(L("Enables the local CHARONOS MCP bridge for external AI tools.", "외부 AI 도구를 위한 로컬 CHARONOS MCP 브리지를 활성화합니다."));
+        mcpHint->setObjectName("SettingsHint");
+        mcpHint->setWordWrap(true);
+        aiv->addWidget(mcpHint);
+        connect(mcp, &QCheckBox::toggled, &dialog, [this](bool on) {
+            QSettings().setValue("ai/mcpEnabled", on);
+            if (on) QSettings().setValue("ai/mcpConsent", true);
+            if (!m_mcp) return;
+            if (on) m_mcp->start(); else m_mcp->stop();
+            showToast(m_mcp->isListening() ? L("CHARONOS MCP server on", "CHARONOS MCP 서버 켜짐") : L("CHARONOS MCP server off", "CHARONOS MCP 서버 꺼짐"));
+        });
+        adv->addWidget(aiCard);
+    }
+#endif
+    adv->addStretch(1);
+
+    // ---- Shortcuts ----
+    auto [shortcuts, shv] = makePage();
+    {
+        auto [keysCard, kv] = makeCard(L("Keyboard shortcuts", "단축키"));
+        auto [hotkeysRow, hotkeys] = makeActionRow(
+            L("Customize key bindings", "단축키 편집"),
+            L("Search, rebind and reset shortcuts without editing files.", "파일을 수정하지 않고 단축키를 검색하고 다시 지정할 수 있습니다."),
+            L("Hotkey manager...", "단축키 관리자..."),
+            "SettingsHotkeys", "keyboard");
+        kv->addWidget(hotkeysRow);
+        connect(hotkeys, &QPushButton::clicked, &dialog, [this] {
+            HotkeyManager manager(m_hotkeys, this);
+            manager.exec();
+        });
+        kv->addWidget(makeDivider());
+        auto [keysRow, keys] = makeActionRow(
+            L("Shortcut reference", "단축키 전체 보기"),
+            L("Open the quick reference cheat sheet for all commands.", "모든 명령의 단축키 빠른 참조 목록을 엽니다."),
+            L("Keyboard shortcuts", "단축키 목록"),
+            "SettingsShortcuts", "help");
+        kv->addWidget(keysRow);
+        connect(keys, &QPushButton::clicked, &dialog, [this] { showShortcuts(); });
+        shv->addWidget(keysCard);
+    }
+    shv->addStretch(1);
+
+
+    stack->addWidget(general);
+    stack->addWidget(appearance);
+    stack->addWidget(playback);
+    stack->addWidget(advanced);
+    stack->addWidget(shortcuts);
+    dialog.setFixedSize(920, 600);
+    dialog.exec();
 }
 
 void MainWindow::exportDialog()
@@ -2026,12 +4232,87 @@ void MainWindow::exportDialog()
     r.comparing = m_compareMode != CompareMode::Off && m_media.server(m_compareId) && m_seq.segments.size() == 1;
     r.size = m_soloId.isEmpty() ? canvasSize() : (loc ? QSize(loc.server->info().width, loc.server->info().height) : QSize());
     if (r.comparing && r.size.isValid()) {
-        if (m_compareMode == CompareMode::SideBySide) r.size.setWidth(r.size.width() * 2);
+        if (m_compareMode == CompareMode::SideBySide || m_compareMode == CompareMode::Grid) r.size.setWidth(r.size.width() * 2);
         if (m_compareMode == CompareMode::TopBottom) r.size.setHeight(r.size.height() * 2);
     }
     r.hasAudio = m_soloId.isEmpty() ? !m_project.timeline.clips.isEmpty() && std::any_of(m_project.timeline.clips.begin(), m_project.timeline.clips.end(), [](const TimelineClip& c) { return c.isAudio(); })
                                     : (loc && loc.server->info().hasAudio) || r.comparing;
-    r.preview = m_view->grabFramebuffer().scaled(QSize(480, 270), Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    // Preview: show the frame fitted to the preview area (not the raw widget with black bars)
+    if (loc) {
+        QImage preview;
+        if (m_compareMode != CompareMode::Off) {
+            // Compose the comparison image (same as export)
+            FrameServer* bs = m_media.server(m_compareId);
+            const FrameCache::Ptr aCached = loc.server->frame(loc.local);
+            const FrameCache::Ptr bCached = bs ? bs->frame(compareFrameFor(loc.rawLocal)) : nullptr;
+            if (aCached && bCached) {
+                const QImage aImg = aCached->toImage();
+                const QImage bImg = bCached->toImage();
+                if (!aImg.isNull() && !bImg.isNull()) {
+                    switch (m_compareMode) {
+                    case CompareMode::Grid:  // exported as A | B
+                    case CompareMode::SideBySide: {
+                        const int w = aImg.width() + bImg.width(), h = std::max(aImg.height(), bImg.height());
+                        preview = QImage(w, h, QImage::Format_ARGB32);
+                        preview.fill(Qt::transparent);
+                        QPainter p(&preview);
+                        p.drawImage(0, 0, aImg);
+                        p.drawImage(aImg.width(), 0, bImg);
+                        break;
+                    }
+                    case CompareMode::TopBottom: {
+                        const int w = std::max(aImg.width(), bImg.width()), h = aImg.height() + bImg.height();
+                        preview = QImage(w, h, QImage::Format_ARGB32);
+                        preview.fill(Qt::transparent);
+                        QPainter p(&preview);
+                        p.drawImage(0, 0, aImg);
+                        p.drawImage(0, aImg.height(), bImg);
+                        break;
+                    }
+                    case CompareMode::Blend: {
+                        preview = aImg.copy();
+                        QPainter p(&preview);
+                        p.setOpacity(0.5);
+                        p.drawImage(0, 0, bImg);
+                        break;
+                    }
+                    case CompareMode::Wipe:
+                    default: {
+                        preview = aImg.copy();
+                        QPainter p(&preview);
+                        const int split = int(preview.width() * m_view->wipe());
+                        if (split > 0 && split < preview.width())
+                            p.drawImage(QRect(split, 0, preview.width() - split, preview.height()), bImg,
+                                        QRect(split, 0, preview.width() - split, preview.height()));
+                        break;
+                    }
+                    }
+                    // Draw compare canvas annotations on the preview
+                    if (!preview.isNull()) {
+                        QPainter p(&preview);
+                        p.setRenderHint(QPainter::Antialiasing);
+                        const QSizeF aSize(aImg.width(), aImg.height());
+                        for (const Source::Entry& e : m_compareSource.renderable(int(loc.rawLocal), m_drawingMode))
+                            AnnotationPainter::paint(p, m_compareSource.evaluated(*e.annotation, int(loc.rawLocal)), aSize, 1.0, false);
+                    }
+                }
+            }
+        } else {
+            const FrameCache::Ptr cached = loc.server->frame(loc.local);
+            if (cached) {
+                preview = cached->toImage();
+                // Draw source annotations on the preview
+                if (!preview.isNull()) {
+                    QPainter p(&preview);
+                    p.setRenderHint(QPainter::Antialiasing);
+                    for (const Source::Entry& e : loc.source->renderable(int(loc.rawLocal), m_drawingMode))
+                        AnnotationPainter::paint(p, loc.source->evaluated(*e.annotation, int(loc.rawLocal)), preview.size(), 1.0, false);
+                }
+            }
+        }
+        if (!preview.isNull())
+            r.preview = preview.scaled(QSize(480, 270), Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    }
     if (m_filter.enabled()) r.filterName = AnalysisFilter::name(m_filter.mode);
     r.suggestedName = m_soloId.isEmpty()
                           ? (m_projectPath.isEmpty() ? QStringLiteral("timeline") : QFileInfo(m_projectPath).completeBaseName())
@@ -2042,13 +4323,38 @@ void MainWindow::exportDialog()
     ExportJob job;
     job.format = dlg.format();
     job.output = dlg.output();
+    job.hardware = QSettings().value("export/hw", true).toBool();
     job.project = m_project;
     job.sequence = m_seq;
     std::tie(job.first, job.last) = dlg.range();
     job.fps = dlg.fps();
     job.scale = dlg.scale();
     job.margin = dlg.margin();
+    if (dlg.includeOutside() && job.notes) {
+        // Calculate the tightest margin that contains every annotation overflowing the video.
+        // Avoids wasting space on a fixed margin while ensuring no annotation is clipped.
+        double maxOverflow = 0.0;
+        for (const Source& s : m_project.sources) {
+            FrameServer* srv = m_media.server(s.id);
+            if (!srv) continue;
+            const QSizeF vs(srv->info().width, srv->info().height);
+            if (vs.isEmpty()) continue;
+            for (const auto& [key, list] : s.annotations) {
+                for (const Annotation& a : list) {
+                    const QRectF box = AnnotationPainter::outline(s.evaluated(a, key), vs).boundingRect();
+                    if (box.isEmpty()) continue;
+                    maxOverflow = std::max({maxOverflow,
+                        std::max(0.0, -box.left() / vs.width()),
+                        std::max(0.0, (box.right() - vs.width()) / vs.width()),
+                        std::max(0.0, -box.top() / vs.height()),
+                        std::max(0.0, (box.bottom() - vs.height()) / vs.height())});
+                }
+            }
+        }
+        job.margin = std::max(job.margin, maxOverflow);
+    }
     job.notes = dlg.notes();
+    job.includeOutside = dlg.includeOutside();
     job.explicitNotesOnly = m_drawingMode;
     job.caption = dlg.caption();
     job.tracks = dlg.tracks();
@@ -2075,8 +4381,21 @@ void MainWindow::exportDialog()
                 ExportJob::Layer l;
                 l.sourceId = p.clip->sourceId;
                 l.local = p.local;
-                l.rect = p.rect;
-                l.opacity = p.clip->opacity;
+                // Stretch to fill the canvas — no letterboxing regardless of source aspect ratio.
+                const QSize canvas = canvasSize();
+                const QSizeF media(p.server->info().width, p.server->info().height);
+                if (!media.isEmpty() && canvas.isValid()) {
+                    const double sx = canvas.width() / media.width();
+                    const double sy = canvas.height() / media.height();
+                    const QSizeF size(canvas.width() * p.clip->scale, canvas.height() * p.clip->scale);
+                    const QPointF centre(canvas.width() / 2.0 + p.clip->posX * canvas.width(),
+                                         canvas.height() / 2.0 + p.clip->posY * canvas.height());
+                    l.rect = QRectF(centre - QPointF(size.width() / 2, size.height() / 2), size);
+                } else {
+                    l.rect = p.rect;
+                }
+                l.adjust = fxAt(p.clip, p.clip->sourceId, p.local);
+                l.opacity = p.clip->opacity * adjust::opacityFactor(l.adjust);
                 l.blend = p.clip->blend;
                 l.primary = seg && p.clip->uid == seg->clipId;
                 frame.push_back(l);
@@ -2097,12 +4416,13 @@ void MainWindow::exportDialog()
         using Layout = ExportJob::Compare::Layout;
         auto& c = job.compare;
         c.layout = m_compareMode == CompareMode::Wipe         ? Layout::Wipe
-                   : m_compareMode == CompareMode::SideBySide ? Layout::SideBySide
+                   : m_compareMode == CompareMode::SideBySide || m_compareMode == CompareMode::Grid ? Layout::SideBySide
                    : m_compareMode == CompareMode::TopBottom  ? Layout::TopBottom
                                                               : Layout::Blend;
         c.sourceId = m_compareId;
         c.wipe = m_view->wipe();
         c.audioFromB = compareAudioFromB();
+        c.audioBoth = compareAudioBoth();
         const MediaInfo& bi = m_media.server(m_compareId)->info();
         const int64_t count = m_seq.segments.front().count;
         for (int64_t i = 0; i <= count; ++i) {
@@ -2113,15 +4433,20 @@ void MainWindow::exportDialog()
     if (!job.isSequence() && QFileInfo::exists(job.output) &&
         QMessageBox::question(this, L("Overwrite", "덮어쓰기"), L("%1 already exists. Overwrite?", "%1 파일이 이미 있습니다. 덮어쓸까요?").arg(QFileInfo(job.output).fileName())) != QMessageBox::Yes)
         return;
+    // Only remove a file this run created: never delete a pre-existing output, and never delete
+    // a source movie when the output path happens to be one (the guard in runExport rejects it).
+    const bool outputExisted = QFileInfo::exists(job.output);
 
     std::atomic<int64_t> done{ 0 };
     std::atomic<bool> cancel{ false };
     QString error;
+    QString usedCodec;
+    bool usedFallback = false;
     bool ok = false;
     QThread* worker = QThread::create([&] {
         // An exception escaping a QThread ends the process; turn it into an export error instead.
         try {
-            ok = runExport(job, done, cancel, &error);
+            ok = runExport(job, done, cancel, &error, &usedCodec, &usedFallback);
         } catch (const std::exception& e) {
             ok = false;
             error = L("Export stopped: %1 (try a smaller size or shorter range)", "내보내기 중단: %1 (크기나 범위를 줄여 보세요)").arg(QString::fromLocal8Bit(e.what()));
@@ -2156,9 +4481,14 @@ void MainWindow::exportDialog()
     progress.hide();
     QApplication::processEvents();
 
-    if (!ok && !job.isSequence()) QFile::remove(job.output);  // don't leave a truncated movie behind
+    if (!ok && !job.isSequence() && !outputExisted) QFile::remove(job.output);  // don't leave a truncated new movie behind
     if (ok) {
-        showToast(L("Export done · %1 frames · %2 s", "내보내기 완료 · %1프레임 · %2초").arg(job.frameCount()).arg(clock.elapsed() / 1000.0, 0, 'f', 1), 4000);
+        const QString codec = usedCodec.isEmpty() ? QString() : QStringLiteral(" · %1").arg(usedCodec);
+        if (usedFallback)
+            showToast(L("Preferred codec unavailable; exported with %1", "선호 코덱을 사용할 수 없어 %1로 내보냈습니다").arg(usedCodec), 4000);
+        else
+            showToast(L("Export done · %1 frames · %2 s%3", "내보내기 완료 · %1프레임 · %2초%3")
+                          .arg(job.frameCount()).arg(clock.elapsed() / 1000.0, 0, 'f', 1).arg(codec), 4000);
         const QString folder = QFileInfo(job.output).absolutePath();
         if (Platform::isAndroid())
             QMessageBox::information(this, L("Export Done", "내보내기 완료"), QDir::toNativeSeparators(job.output));
@@ -2176,41 +4506,129 @@ void MainWindow::exportCurrentFrame()
     m_view->commitEdits();
     const Loc loc = locate(m_current);
     if (!loc) return;
-    Source* source = loc.source;
-    FrameServer* server = loc.server;
-    int64_t local = loc.local, notesFrame = loc.rawLocal;
-    if (m_compareMode != CompareMode::Off && m_view->activeSide() == 1) {
-        if (auto* b = m_project.find(m_compareId); b && m_media.server(m_compareId)) {
-            source = b; server = m_media.server(m_compareId);
-            local = notesFrame = compareFrameFor(loc.rawLocal);
+
+    QImage still;
+    Source dialogSource;
+    int64_t notesFrame = loc.rawLocal;
+
+    if (m_compareMode != CompareMode::Off) {
+        // Compare mode: compose the A+B comparison image (what's shown on screen)
+        FrameServer* bs = m_media.server(m_compareId);
+        if (!bs) return;
+        const FrameCache::Ptr aCached = loc.server->frame(loc.local);
+        const int64_t bLocal = compareFrameFor(loc.rawLocal);
+        const FrameCache::Ptr bCached = bs->frame(bLocal);
+        if (!aCached || !bCached) {
+            showToast(L("Decoding frame…", "프레임을 디코딩하는 중입니다"));
+            return;
+        }
+        const QImage aImg = aCached->toImage();
+        const QImage bImg = bCached->toImage();
+        if (aImg.isNull() || bImg.isNull()) return;
+
+        // Compose based on compare mode
+        switch (m_compareMode) {
+        case CompareMode::Grid:  // exported as A | B
+        case CompareMode::SideBySide: {
+            const int w = aImg.width() + bImg.width(), h = std::max(aImg.height(), bImg.height());
+            still = QImage(w, h, QImage::Format_ARGB32);
+            still.fill(Qt::transparent);
+            QPainter p(&still);
+            p.drawImage(0, 0, aImg);
+            p.drawImage(aImg.width(), 0, bImg);
+            break;
+        }
+        case CompareMode::TopBottom: {
+            const int w = std::max(aImg.width(), bImg.width()), h = aImg.height() + bImg.height();
+            still = QImage(w, h, QImage::Format_ARGB32);
+            still.fill(Qt::transparent);
+            QPainter p(&still);
+            p.drawImage(0, 0, aImg);
+            p.drawImage(0, aImg.height(), bImg);
+            break;
+        }
+        case CompareMode::Blend: {
+            still = aImg.copy();
+            QPainter p(&still);
+            p.setOpacity(0.5);
+            p.drawImage(0, 0, bImg);
+            break;
+        }
+        case CompareMode::Wipe:
+        default: {
+            still = aImg.copy();
+            QPainter p(&still);
+            const int split = int(still.width() * m_view->wipe());
+            if (split > 0 && split < still.width())
+                p.drawImage(QRect(split, 0, still.width() - split, still.height()), bImg,
+                            QRect(split, 0, still.width() - split, still.height()));
+            break;
+        }
+        }
+
+        // Apply compare canvas annotations to the composed image (A's coordinate space),
+        // respecting layer visibility and opacity.
+        if (!still.isNull()) {
+            QPainter p(&still);
+            p.setRenderHint(QPainter::Antialiasing);
+            const Session& cls = layerSession();
+            for (const Source::Entry& e : m_compareSource.renderable(int(notesFrame), m_drawingMode)) {
+                const QString lid = e.annotation->layerId;
+                if (!layers::visible(cls, lid)) continue;
+                Annotation a = m_compareSource.evaluated(*e.annotation, int(notesFrame));
+                a.opacity *= layers::opacity(cls, lid);
+                AnnotationPainter::paint(p, a, aImg.size(), 1, false);
+            }
+        }
+
+        // Use an empty source for the dialog — annotations are already on the image
+        dialogSource.id = QStringLiteral("__compare__");
+        dialogSource.media.fileName = L("Compare View", "비교 보기");
+        dialogSource.fps = loc.source->fps;
+        dialogSource.frameCount = loc.server->frameCount();
+    } else {
+        // Normal mode: export the single source frame
+        FrameCache::Ptr cached = loc.server->frame(loc.local);
+        if (!cached) {
+            showToast(L("Decoding frame…", "프레임을 디코딩하는 중입니다"));
+            return;
+        }
+        still = cached->toImage();
+        dialogSource = *loc.source;
+        // Layer-aware export: drop hidden layers and fold each layer's opacity into its
+        // annotations, so the saved frame matches what the canvas shows.
+        dialogSource.annotations.clear();
+        const Session& ls = layerSession();
+        for (const Source::Entry& e : loc.source->renderable(int(notesFrame), m_drawingMode)) {
+            const QString lid = e.annotation->layerId;
+            if (!layers::visible(ls, lid)) continue;
+            Annotation a = *e.annotation;
+            a.opacity *= layers::opacity(ls, lid);
+            dialogSource.annotations[int(notesFrame)].append(a);
         }
     }
-    FrameCache::Ptr cached = server->frame(local);
-    if (!cached) {
-        showToast(L("Decoding frame…", "프레임을 디코딩하는 중입니다"));
-        return;
-    }
-    // The cache keeps Y'CbCr planes; stills need RGB pixels.
-    const QImage still = cached->toImage();
+
     if (still.isNull()) {
         showToast(L("Can't convert this frame.", "이 프레임을 변환할 수 없습니다."));
         return;
     }
     const QImage* frame = &still;
-    FrameExportDialog dialog(*frame, *source, int(notesFrame), this, trailFrames());
+    FrameExportDialog dialog(*frame, dialogSource, int(notesFrame), this, trailFrames());
     if (dialog.exec() != QDialog::Accepted) return;
     auto options = dialog.options(); options.trackRange = trailFrames(); options.explicitNotesOnly = m_drawingMode;
     QSettings s;
-    const QString base = QFileInfo(source->displayName()).completeBaseName();
+    const QString base = QFileInfo(dialogSource.displayName()).completeBaseName();
     const QString suffix = QString::fromLatin1(dialog.format());
     QString path = QFileDialog::getSaveFileName(
         this, L("Export Frame", "현재 프레임 저장"),
         QDir(s.value("lastExportDir", QStandardPaths::writableLocation(QStandardPaths::PicturesLocation)).toString())
-            .filePath(QStringLiteral("%1_%2.%3").arg(base).arg(local, 4, 10, QChar('0')).arg(suffix)),
+            .filePath(QStringLiteral("%1_%2.%3").arg(base).arg(notesFrame, 4, 10, QChar('0')).arg(suffix)),
         QStringLiteral("%1 (*.%2)").arg(QString::fromLatin1(dialog.format()).toUpper(), suffix));
     if (path.isEmpty()) return;
     if (QFileInfo(path).suffix().isEmpty()) path += "." + suffix;
-    const QImage out = composeStillFrame(*frame, *source, int(notesFrame), options);
+    // Compare mode: annotations already on the image; use empty source for composeStillFrame
+    const Source composeSource = m_compareMode != CompareMode::Off ? Source() : dialogSource;
+    const QImage out = composeStillFrame(*frame, composeSource, int(notesFrame), options);
     if (out.isNull()) {
         QMessageBox::warning(this, L("Export Failed", "내보내기 실패"), L("Cannot allocate output image. Reduce the scale or content extent.", "출력 이미지를 만들 수 없습니다. 배율이나 내용의 범위를 줄이세요."));
         return;
@@ -2231,6 +4649,13 @@ void MainWindow::exportCurrentFrame()
 
 void MainWindow::setSolo(const QString& sourceId)
 {
+    if (!sourceId.isEmpty()) {
+        if (const Source* s = m_project.find(sourceId); s && s->media.isModel3D()) {
+            openModel3DSource(sourceId);
+            return;
+        }
+    }
+    if (isViewport3dActive()) setViewport3dActive(false);
     if (sourceId == m_soloId && !m_seq.segments.isEmpty()) return;
     m_view->commitEdits();
     if (m_pending) commitEdit();
@@ -2241,6 +4666,19 @@ void MainWindow::setSolo(const QString& sourceId)
     const int64_t keepLocal = loc ? loc.local : 0;
     m_soloId = sourceId;
     m_soloLoop = false;
+    // 2D animation workspace: a soloed Canvas opens the animation panels, not the timeline.
+    // show()/hide() are idempotent, so an already-open panel keeps the position and size the user
+    // chose, and no duplicate is ever created. Viewer-only mode keeps every dock hidden.
+    if (!m_viewerOnly) {
+        const bool canvasSolo = isCanvasSolo();
+        if (canvasSolo) {
+            if (m_animDock) m_animDock->show();
+            if (m_layerDock) m_layerDock->show();
+        } else if (m_animDock) {
+            // Leaving 2D animation: the strip is mode-specific, so hide it (its frames are kept).
+            m_animDock->hide();
+        }
+    }
     rebuildSequence();
     int64_t g = m_seq.globalFor(sourceId.isEmpty() ? keepId : sourceId, sourceId == keepId || sourceId.isEmpty() ? keepLocal : 0);
     goToFrame(std::max<int64_t>(0, g));
@@ -2383,6 +4821,23 @@ int64_t MainWindow::compareSpan() const
 
 void MainWindow::goToFrame(int64_t global)
 {
+    m_justInsertedImageId.clear();  // a frame change ends any pending image placement
+    if (isViewport3dActive()) {
+        const int total = std::max(1, m_total3dFrames);
+        const int f = std::clamp<int>(int(global), 0, total - 1);
+        if (f != m_current3dFrame) {
+            if (m_viewport3d && m_viewport3d->canvas()) m_viewport3d->canvas()->commitEdits();
+            if (m_pending) commitEdit();
+        }
+        m_current = f;
+        m_current3dFrame = f;
+        if (m_viewport3d && m_viewport3d->canvas()) m_viewport3d->canvas()->setAnimationFrame(f);
+        if (m_timeline) m_timeline->setCurrent(f);
+        updateReadout();
+
+        refreshAnnotations();
+        return;
+    }
     if (m_seq.total <= 0) return;
     global = std::clamp<int64_t>(global, 0, m_seq.total - 1);
     if (m_stepped && m_playing) {
@@ -2432,13 +4887,18 @@ void MainWindow::goToFrame(int64_t global)
         // The canvas is the timeline's frame; the edited picture sits in it with its clip's transform.
         const QSize canvas = canvasSize();
         m_view->setMediaSize(canvas);
-        if (const TimelineClip* clip = m_project.timeline.clip(loc.segment->clipId))
+        if (const TimelineClip* clip = m_project.timeline.clip(loc.segment->clipId)) {
             m_view->setPrimaryPlacement(media, placementFor(*clip, media, canvas), float(clip->opacity), clip->blend);
-        else
+            m_view->setPrimaryAdjust(fxAt(clip, clip->sourceId, loc.local));  // source + clip fx, keyed amounts at this frame
+        } else {
             m_view->setPrimaryPlacement({}, {});
+            m_view->setPrimaryAdjust({});
+        }
     } else {
+        // A source on its own (solo / compare): its own adjustments, not a clip's.
         m_view->setMediaSize(media);
         m_view->setPrimaryPlacement({}, {});
+        m_view->setPrimaryAdjust(fxAt(nullptr, loc.source->id, loc.local));
     }
     const QString key = loc.source->id + ':' + QString::number(loc.local);
     if (key != m_shownKey) {
@@ -2459,6 +4919,7 @@ void MainWindow::goToFrame(int64_t global)
     refreshFilter();
     if (loc.source->id != m_lastSourceId) {  // moved onto another clip
         m_lastSourceId = loc.source->id;
+        updateResolutionMenu(media);
         refreshProjectTree();
         m_clipList->viewport()->update();
         refreshProperties();
@@ -2471,6 +4932,22 @@ void MainWindow::goToFrame(int64_t global)
     updateReadout();
     if (m_graph && m_graphDock && m_graphDock->isVisible()) m_graph->setCurrentFrame(int(loc.rawLocal));
     if (m_notesDock && m_notesDock->isVisible()) syncNoteEditor();
+    if (m_fxDock && m_fxDock->isVisible()) refreshFxPanel();
+    // Sync Easy 2D Animation frame list selection. Signals are blocked so this never re-enters
+    // currentRowChanged -> goToFrame.
+    if (m_animList && m_animDock && !m_animDock->isHidden()) {
+        const QSignalBlocker block(m_animList);
+        for (int i = 0; i < m_animList->count(); ++i) {
+            const QListWidgetItem* item = m_animList->item(i);
+            if (!item || item->data(Qt::UserRole).typeId() == QMetaType::QString) continue;
+            if (item->data(Qt::UserRole).toLongLong() == m_current) {
+                if (m_animList->currentRow() != i) m_animList->setCurrentRow(i);
+                break;
+            }
+        }
+    }
+    // Layer thumbnails show the current frame's content, so they follow the playhead.
+    refreshLayerPanel();
 }
 
 void MainWindow::step(int delta)
@@ -2514,7 +4991,7 @@ int64_t MainWindow::steppedFrameFor(int64_t position) const
 
 void MainWindow::togglePlay(bool stepped)
 {
-    if (m_seq.total <= 0) return;
+    if (m_seq.total <= 0 && !(isViewport3dActive() && m_total3dFrames > 1)) return;
     if (m_shuttleTimer.isActive()) {  // Space stops J / L shuttling
         m_shuttleTimer.stop();
         m_shuttle = 0;
@@ -2571,6 +5048,7 @@ void MainWindow::stopPlayback()
 bool MainWindow::audioDrives()
 {
     if (timelineAudio()) return m_audio.playingMix();
+    if (compareAudioBoth()) return m_audio.playingMix();
     if (!m_audio.isPlaying() || m_audioPlayingId.isEmpty()) return false;
     if (compareAudioFromB()) return m_audioPlayingId == m_compareId;
     const Loc loc = locate(m_current);
@@ -2591,6 +5069,18 @@ void MainWindow::countShownFrame()
 void MainWindow::onPlayTick()
 {
     if (!m_playing) return;
+    if (isViewport3dActive()) {
+        const qint64 now = m_clock.nsecsElapsed();
+        if (now < m_nextDueNs) return;
+        const qint64 frameNs = qint64(1e9 / std::max(1.0, viewFps()));
+        const auto [a, b] = playRange();
+        const int64_t next = (m_current3dFrame >= b || m_current3dFrame < a) ? a : (m_current3dFrame + 1);
+        countShownFrame();
+        goToFrame(next);
+        m_nextDueNs += frameNs;
+        if (now - m_nextDueNs > 3 * frameNs) m_nextDueNs = now + frameNs;
+        return;
+    }
     if (m_soloId.isEmpty() && !m_stepped) {
         timelineTick();
         return;
@@ -2636,7 +5126,16 @@ void MainWindow::onPlayTick()
         const MediaInfo& ai = loc.server->info();
         const double nativeFps = std::max(1.0, ai.fps);
         int64_t heardLocal = 0;
-        if (compareAudioFromB()) {
+        if (compareAudioBoth()) {
+            // Both: the mix runs on the sequence clock, and A is the master. A's frames are the
+            // sequence frames (compare soloes A with no trim), so the position is A's frame.
+            // Bound by the sequence (not A): when B is longer, A holds its last frame. The upper
+            // bound is one past the last frame so the Out/loop guard below (heard > limit) fires
+            // exactly as the single-A path's MediaInfo::frameAt extrapolation does.
+            const double pos = m_audio.position() - m_audioOffsetMs / 1000.0;
+            heardLocal = std::clamp<int64_t>(int64_t(std::llround(pos * viewFps())), 0,
+                                             std::max<int64_t>(0, m_seq.total));
+        } else if (compareAudioFromB()) {
             // B's sound is playing: find the A frame whose B picture is being heard.
             const MediaInfo& bi = m_media.server(m_compareId)->info();
             if (m_compareByTime) {
@@ -2727,6 +5226,8 @@ void MainWindow::onFrameReady(const QString& id, qint64 index)
     }
     if (m_compareMode != CompareMode::Off && id == m_compareId && loc && index == compareFrameFor(loc.rawLocal))
         updateCompareFrame(m_playing);
+    else if (m_compareMode == CompareMode::Grid && (id == m_compareExtra[0] || id == m_compareExtra[1]))
+        updateCompareFrame(m_playing);
     const int ghostReach = std::max(m_onionVideoBefore, m_onionVideoAfter) * std::max(1, m_onionStep);
     if (m_onion && (!m_playing || m_onionWhilePlaying) && ghostReach > 0 && loc) {
         const bool nearA = id == loc.source->id && std::abs(index - loc.local) <= ghostReach;
@@ -2738,7 +5239,8 @@ void MainWindow::onFrameReady(const QString& id, qint64 index)
 
 std::pair<int64_t, int64_t> MainWindow::playRange() const
 {
-    const int64_t last = std::max<int64_t>(0, m_seq.total - 1);
+    const int64_t total = isViewport3dActive() ? int64_t(m_total3dFrames) : m_seq.total;
+    const int64_t last = std::max<int64_t>(0, total - 1);
     int64_t in = 0, out = 0;
     if (m_soloId.isEmpty()) {
         in = m_project.timeline.loopIn;
@@ -2813,6 +5315,54 @@ void MainWindow::setCompareSource(const QString& id)
     setCompareMode(m_compareMode == CompareMode::Off ? m_lastCompareMode : m_compareMode);
 }
 
+void MainWindow::setCompareSlotSource(int slot, const QString& id)
+{
+    if (!m_media.server(id)) return;
+    if (slot == 1) {
+        setCompareSource(id);
+        return;
+    }
+    if (slot < 2 || slot > 3) return;
+    m_compareExtra[slot - 2] = id;
+    if (m_compareMode != CompareMode::Grid) setCompareMode(CompareMode::Grid);
+    updateCompareFrame(m_playing);
+}
+
+void MainWindow::showCompareAddMenu(int slot, const QPoint& globalPos)
+{
+    auto* menu = new QMenu(this);
+    menu->setObjectName(QStringLiteral("CompareAddMenu"));
+    menu->setAttribute(Qt::WA_DeleteOnClose);
+    if (slot == 0) {
+        menu->addAction(Icons::icon("import"), L("Import Media...", "미디어 가져오기..."), this, [this] { importDialog(); });
+    } else {
+        // Videos of the project that are not on screen yet, then a file dialog for a new one.
+        const Loc loc = locate(m_current);
+        QSet<QString> shown{ m_compareId, m_compareExtra[0], m_compareExtra[1] };
+        if (loc) shown.insert(loc.source->id);
+        for (const Source& s : m_project.sources) {
+            if (s.media.isModel3D() || shown.contains(s.id) || !m_media.server(s.id)) continue;
+            const QString id = s.id;
+            QAction* a = menu->addAction(Icons::icon(s.media.isSequence() ? "images" : "video"), s.displayName(), this,
+                                         [this, slot, id] { setCompareSlotSource(slot, id); });
+            a->setObjectName(QStringLiteral("CompareAdd/") + id);
+        }
+        if (!menu->actions().isEmpty()) menu->addSeparator();
+        QAction* open = menu->addAction(Icons::icon("import"), L("Open Video...", "영상 열기..."), this, [this, slot] {
+            QSettings s;
+            const QStringList files = QFileDialog::getOpenFileNames(this, L("Open Video to Compare", "비교할 영상 열기"),
+                                                                    s.value("lastMediaDir").toString(), mediaFilter(false));
+            if (files.isEmpty()) return;
+            s.setValue("lastMediaDir", QFileInfo(files.first()).absolutePath());
+            const QStringList ids = importPaths(files, false);
+            for (const QString& id : ids)
+                if (m_media.server(id)) return setCompareSlotSource(slot, id);
+        });
+        open->setObjectName(QStringLiteral("CompareAdd/Open"));
+    }
+    menu->popup(globalPos);
+}
+
 void MainWindow::setCompareByTime(bool byTime)
 {
     if (byTime == m_compareByTime) return;
@@ -2848,14 +5398,15 @@ void MainWindow::refreshCompareBar()
     m_compareBar->setVisible(on);
     if (!on) return;
     QVector<CompareBar::SourceItem> items;
-    for (const Source& s : m_project.sources) items.append({ s.id, s.displayName(), m_media.server(s.id) != nullptr });
+    for (const Source& s : m_project.sources)
+        if (!s.media.isModel3D()) items.append({ s.id, s.displayName(), m_media.server(s.id) != nullptr });
     const Loc loc = locate(m_current);
     m_compareBar->setSources(items, loc ? loc.source->id : QString(), m_compareId);
     m_compareBar->setMode(m_compareMode);
     m_compareBar->setSyncByTime(m_compareByTime);
     m_compareBar->setOffset(m_compareOffset);
-    m_compareBar->setEditSide(m_view->activeSide());
-    m_compareBar->setAudioSource(m_compareAudio == CompareAudio::A ? 1 : m_compareAudio == CompareAudio::B ? 2 : 0);
+    m_compareBar->setAudioSource(m_compareAudio == CompareAudio::A ? 1 : m_compareAudio == CompareAudio::B ? 2
+                                      : m_compareAudio == CompareAudio::Both ? 3 : 0);
 }
 
 void MainWindow::chooseA(const QString& id)
@@ -2891,12 +5442,38 @@ void MainWindow::setCompareMode(CompareMode mode)
                 m_compareId = s.id;
                 break;
             }
-        if (m_compareId.isEmpty()) {
-            showToast(L("Compare needs at least two sources", "비교하려면 소스가 2개 이상 필요합니다"));
-            mode = CompareMode::Off;
-        }
+        // Item #41 (9): compare also opens with one video (or none): the empty pane shows a "+"
+        // that picks or opens the video to compare with.
+        if (m_compareId.isEmpty() && m_compareMode == CompareMode::Off)
+            showToast(L("Click + to add a video to compare", "+를 눌러 비교할 영상을 추가하세요"), 2500);
+    }
+    for (QString& extra : m_compareExtra)
+        if (!extra.isEmpty() && !m_media.server(extra)) extra.clear();
+    // Save current compare canvas to the old mode's storage before switching
+    if (m_compareMode != CompareMode::Off && m_project.hasSessions()) {
+        const int oldIdx = static_cast<int>(m_compareMode) - 1;
+        if (oldIdx >= 0 && oldIdx < 5)
+            m_project.session().compareCanvases[oldIdx] = m_compareSource.annotations;
     }
     m_compareMode = mode;
+    if (mode == CompareMode::Off) m_compareSource = Source();  // clear compare canvas
+    // Load the new mode's compare canvas into the temporary source
+    if (mode != CompareMode::Off && m_project.hasSessions()) {
+        const int newIdx = static_cast<int>(mode) - 1;
+        if (newIdx >= 0 && newIdx < 5) {
+            m_compareSource = Source();
+            m_compareSource.id = QStringLiteral("__compare_canvas__");
+            m_compareSource.media.fileName = L("Compare Canvas", "비교 캔버스");
+            m_compareSource.annotations = m_project.session().compareCanvases[newIdx];
+            const Loc loc = locate(m_current);
+            if (loc) {
+                m_compareSource.fps = loc.source->fps;
+                m_compareSource.frameCount = loc.server->frameCount();
+                m_compareSource.media.width = loc.server->info().width;
+                m_compareSource.media.height = loc.server->info().height;
+            }
+        }
+    }
     if (mode != CompareMode::Off) {
         m_lastCompareMode = mode;
         QSettings().setValue("compare/layout", int(mode));
@@ -2948,14 +5525,38 @@ void MainWindow::updateCompareFrame(bool playing)
 {
     if (m_compareMode == CompareMode::Off) {
         m_view->setCompareFrame(nullptr, {});
+        m_view->setCompareExtra(2, nullptr, {}, {});
+        m_view->setCompareExtra(3, nullptr, {}, {});
         return;
     }
     const Loc loc = locate(m_current);
     FrameServer* bs = m_media.server(m_compareId);
     const Source* b = m_project.find(m_compareId);
-    if (!loc || !bs || !b) return;
+    // Item #41 (10): C and D of the Grid follow A by time (or by frame number).
+    for (int i = 0; i < 2; ++i) {
+        FrameServer* cs = m_compareMode == CompareMode::Grid ? m_media.server(m_compareExtra[i]) : nullptr;
+        const Source* c = cs ? m_project.find(m_compareExtra[i]) : nullptr;
+        const MediaInfo* ai = currentInfo();
+        if (!loc || !cs || !c || !ai || cs->frameCount() <= 0) {
+            m_view->setCompareExtra(2 + i, nullptr, {}, {});
+            continue;
+        }
+        const double played = (ai->timeOf(loc.rawLocal) - ai->startTime()) * std::max(1.0, ai->fps) / viewFps();
+        const int64_t f = std::clamp<int64_t>(m_compareByTime ? cs->info().frameAt(cs->info().startTime() + played) : loc.rawLocal,
+                                              0, cs->frameCount() - 1);
+        cs->request(f, playing, 0, cs->frameCount() - 1);
+        if (FrameCache::Ptr img = cs->frame(f)) m_view->setCompareExtra(2 + i, img, QSize(cs->info().width, cs->info().height), c->displayName());
+    }
+    if (!loc || !bs || !b) {
+        // One video (or none): B stays empty and shows its "+" (Item #41 (9)).
+        m_view->setCompareFrame(nullptr, {});
+        m_shownCompareKey.clear();
+        m_view->setCompareLabels(loc ? loc.source->displayName() : QString(), QString());
+        return;
+    }
     const int64_t bl = compareFrameFor(loc.rawLocal);
     bs->request(bl, playing, 0, bs->frameCount() - 1);
+    m_view->setCompareAdjust(fxAt(nullptr, m_compareId, bl));  // B with its source's own fx
     const QString key = m_compareId + ':' + QString::number(bl);
     if (key != m_shownCompareKey)
         if (FrameCache::Ptr img = bs->frame(bl)) {
@@ -2969,6 +5570,21 @@ void MainWindow::updateCompareFrame(bool playing)
 
 void MainWindow::refreshAnnotations()
 {
+    if (isViewport3dActive() && m_viewport3d && m_viewport3d->canvas()) {
+        QVector<Annotation> items3d;
+        if (const Source* s3d = m_project.find(m_activeModel3dId); s3d && s3d->media.isModel3D()) {
+            const Session& ls3d = layerSession();
+            for (const Source::Entry& e : s3d->renderable(m_current3dFrame, m_drawingMode)) {
+                const QString lid = e.annotation->layerId;
+                if (!layers::visible(ls3d, lid)) continue;
+                Annotation a = s3d->evaluated(*e.annotation, m_current3dFrame);
+                a.opacity *= layers::opacity(ls3d, lid);
+                if (layers::locked(ls3d, lid)) a.locked = true;
+                items3d.append(std::move(a));
+            }
+        }
+        m_viewport3d->canvas()->setAnnotations(items3d);
+    }
     QVector<Viewport::Item> items;
     QVector<Viewport::Ghost> ghosts;
     QVector<Viewport::FrameGhost> frameGhosts;
@@ -2983,7 +5599,25 @@ void MainWindow::refreshAnnotations()
         return;
     }
     const int local = int(loc.rawLocal);
-    for (const Source::Entry& e : loc.source->renderable(local, m_drawingMode)) items.append({ loc.source->evaluated(*e.annotation, local), e.inherited });
+    // Layer-aware annotation collection: hidden layers are skipped, layer opacity is folded into
+    // Annotation::opacity, and a locked layer exports its annotations as locked so the viewport
+    // refuses to drag / erase / restyle them.
+    const Session& ls = layerSession();
+    auto appendLayerAware = [&](const Source& src, QVector<Viewport::Item>& out) {
+        for (const Source::Entry& e : src.renderable(local, m_drawingMode)) {
+            const QString lid = e.annotation->layerId;
+            if (!layers::visible(ls, lid)) continue;
+            Annotation a = src.evaluated(*e.annotation, local);
+            a.opacity *= layers::opacity(ls, lid);
+            if (layers::locked(ls, lid)) a.locked = true;
+            out.append({ a, e.inherited });
+        }
+    };
+    // In compare mode, annotations come from the compare canvas (per-mode), not from source A.
+    if (m_compareMode != CompareMode::Off)
+        appendLayerAware(m_compareSource, items);
+    else
+        appendLayerAware(*loc.source, items);
 
     // Onion skin for one side, the way 2D animation packages do it:
     //  - drawings: the previous / next drawings (Keys mode) or whatever is drawn N frames away
@@ -3018,43 +5652,71 @@ void MainWindow::refreshAnnotations()
         }
     }
     if (m_filter.mode == AnalysisFilter::Mode::MotionHighlight && local > 0) wantA << local - 1;
-    auto onion = [&](const Source& src, FrameServer* srv, int at, int64_t count, int side) {
+    // Lanes switched off in the timeline hide their ghosts too (same rule as the drawings above).
+    QSet<int> hiddenLanes;
+    QHash<QString, int> laneOf;
+    if (m_soloId.isEmpty()) {
+        for (int i = 0; i < m_project.timeline.noteTracks.size(); ++i)
+            if (!m_project.timeline.noteTracks[i].visible) hiddenLanes.insert(i);
+        if (!hiddenLanes.isEmpty()) laneOf = noteLanes(*loc.source);
+    }
+    // `notes` is the canvas whose drawings are ghosted (source A, or the compare canvas while
+    // comparing, since that is where the user draws); `srv` provides the video ghosts.
+    // Before 1.2.9 the ghosts were taken from source A even while comparing, and drawing mode
+    // (one-frame exposure) skipped drawing ghosts altogether, so drawn notes never showed as
+    // onion skin there.
+    auto onion = [&](const Source* notes, FrameServer* srv, int at, int64_t count, int side) {
         const int step = std::max(1, m_onionStep);
         const QColor before = m_onionTint ? m_onionBeforeColor : QColor();
         const QColor after = m_onionTint ? m_onionAfterColor : QColor();
         auto addDrawing = [&](int key, int evalFrame, const QColor& tint, double opacity) {
-            if (m_drawingMode) return;
-            const auto it = src.annotations.find(key);
-            if (it == src.annotations.end()) return;
-            for (const Annotation& a : it->second)
-                ghosts.append({ src.evaluated(a, evalFrame), tint, opacity, side });  // invalid tint = own colour
-        };
-        const int shown = src.keyAt(at);
-        if (m_onionMode == 0) {
-            const QVector<int> keys = src.annotatedFrames();  // non-empty keys only
-            int n = 0;
-            for (auto it = keys.rbegin(); it != keys.rend() && n < m_onionBefore; ++it)
-                if (*it < (shown >= 0 ? shown : at + 1)) addDrawing(*it, *it, before, falloff(n++, m_onionBefore));
-            n = 0;
-            for (int k : keys)
-                if (k > at && n < m_onionAfter) addDrawing(k, k, after, falloff(n++, m_onionAfter));
-        } else {
-            // Frames mode: what is on screen d*step frames away, skipping the drawing already shown.
-            QSet<int> used{ shown };
-            for (int d = 1; d <= m_onionBefore; ++d) {
-                const int f = at - d * step;
-                const int key = f >= 0 ? src.keyAt(f) : -1;
-                if (key >= 0 && !used.contains(key) && !src.annotations.at(key).isEmpty()) {
-                    used.insert(key);
-                    addDrawing(key, f, before, falloff(d - 1, m_onionBefore));
-                }
+            const auto it = notes->annotations.find(key);
+            if (it == notes->annotations.end()) return;
+            for (const Annotation& a : it->second) {
+                // Onion-skin ghosts respect layer visibility too, so hiding a layer hides its
+                // adjacent-frame previews as well.
+                if (!layers::visible(ls, a.layerId)) continue;
+                if (!hiddenLanes.isEmpty() && notes == loc.source &&
+                    hiddenLanes.contains(laneOf.value(a.id, std::max(0, a.lane)))) continue;
+                Annotation g = notes->evaluated(a, evalFrame);
+                g.opacity *= layers::opacity(ls, a.layerId);
+                ghosts.append({ g, tint, opacity, side });  // invalid tint = own colour
             }
-            for (int d = 1; d <= m_onionAfter; ++d) {
-                const int f = at + d * step;
-                const int key = f < count ? src.keyAt(f) : -1;
-                if (key >= 0 && !used.contains(key) && !src.annotations.at(key).isEmpty()) {
-                    used.insert(key);
-                    addDrawing(key, f, after, falloff(d - 1, m_onionAfter));
+        };
+        // Key whose drawing is on screen at frame f: the held key, or in drawing mode only a key
+        // drawn on exactly that frame.
+        auto keyFor = [&](int f) {
+            if (!m_drawingMode) return notes->keyAt(f);
+            return notes->annotations.count(f) ? f : -1;
+        };
+        if (notes) {
+            const int shown = keyFor(at);
+            if (m_onionMode == 0) {
+                const QVector<int> keys = notes->annotatedFrames();  // non-empty keys only
+                int n = 0;
+                for (auto it = keys.rbegin(); it != keys.rend() && n < m_onionBefore; ++it)
+                    if (*it < (shown >= 0 ? shown : at + 1)) addDrawing(*it, *it, before, falloff(n++, m_onionBefore));
+                n = 0;
+                for (int k : keys)
+                    if (k > at && n < m_onionAfter) addDrawing(k, k, after, falloff(n++, m_onionAfter));
+            } else {
+                // Frames mode: what is on screen d*step frames away, skipping the drawing already shown.
+                QSet<int> used{ shown };
+                for (int d = 1; d <= m_onionBefore; ++d) {
+                    const int f = at - d * step;
+                    const int key = f >= 0 ? keyFor(f) : -1;
+                    if (key >= 0 && !used.contains(key) && !notes->annotations.at(key).isEmpty()) {
+                        used.insert(key);
+                        addDrawing(key, f, before, falloff(d - 1, m_onionBefore));
+                    }
+                }
+                for (int d = 1; d <= m_onionAfter; ++d) {
+                    const int f = at + d * step;
+                    const int key = f < count ? keyFor(f) : -1;
+                    if (key >= 0 && !used.contains(key) && !notes->annotations.at(key).isEmpty()) {
+                        used.insert(key);
+                        addDrawing(key, f, after, falloff(d - 1, m_onionAfter));
+                    }
                 }
             }
         }
@@ -3071,16 +5733,21 @@ void MainWindow::refreshAnnotations()
             if (d <= m_onionVideoAfter) addFrame(int64_t(at) + int64_t(d) * step, d - 1, m_onionVideoAfter, after);
         }
     };
-    if (showGhosts) onion(*loc.source, loc.server, local, loc.server->frameCount(), 0);
+    if (showGhosts)
+        onion(m_compareMode != CompareMode::Off ? &m_compareSource : loc.source, loc.server, local, loc.server->frameCount(), 0);
 
     QVector<Viewport::Item> bItems;
+    // In compare mode, annotations come from the compare canvas (loaded above as `items`).
+    // B source annotations are NOT shown — compare mode has its own independent canvas.
     const Source* b = m_compareMode != CompareMode::Off ? m_project.find(m_compareId) : nullptr;
     FrameServer* bs = b ? m_media.server(m_compareId) : nullptr;
     const int bLocal = bs ? int(compareFrameFor(loc.rawLocal)) : 0;
-    if (bs) {
+    if (bs && m_compareMode == CompareMode::Off) {
         for (const Source::Entry& e : b->renderable(bLocal, m_drawingMode)) bItems.append({ b->evaluated(*e.annotation, bLocal), e.inherited });
-        // B's video ghosts only where B has its own area (they would sit on A otherwise)
-        if (showGhosts) onion(*b, bs, bLocal, bs->frameCount(), 1);
+    }
+    if (bs && m_compareMode != CompareMode::Off) {
+        // B's video ghosts still show, but no B source annotations
+        if (showGhosts) onion(nullptr, bs, bLocal, bs->frameCount(), 1);
     }
     // Ask for ghost frames that aren't decoded yet (they arrive through onFrameReady).
     if (wantA != m_onionVideoFrames) {
@@ -3182,12 +5849,8 @@ void MainWindow::loopReviewRange(int64_t frame)
     if (key != m_reviewKeys.begin()) first = std::max(first, *std::prev(key));
     if (key != m_reviewKeys.end()) last = std::min(last, *key - 1);
     if (m_playing) stopPlayback();
-    if (m_soloId.isEmpty()) {
-        m_project.timeline.loopIn = int(first); m_project.timeline.loopOut = int(last);
-        m_project.timeline.loopEnabled = true; setDirty(true);
-    } else { m_soloIn = first; m_soloOut = last; m_soloLoop = true; }
     goToFrame(first);
-    updateLoopUi();
+    commitLoop({ true, first, last });
 }
 
 void MainWindow::beginEdit(const QString& sourceId, int frame)
@@ -3196,7 +5859,9 @@ void MainWindow::beginEdit(const QString& sourceId, int frame)
         if (!m_pending->isTrack && m_pending->sourceId == sourceId && m_pending->frame == frame) return;
         commitEdit();
     }
-    const Source* s = m_project.find(sourceId);
+    // In compare mode, the edit target is m_compareSource (not in m_project.sources)
+    const Source* s = (m_compareMode != CompareMode::Off && sourceId == m_compareSource.id)
+                          ? &m_compareSource : m_project.find(sourceId);
     if (!s) return;
     Edit e;
     e.sourceId = sourceId;
@@ -3209,7 +5874,10 @@ void MainWindow::commitEdit()
 {
     if (!m_pending) return;
     ++m_annotationRev;
-    if (Source* s = m_project.find(m_pending->sourceId)) {
+    // In compare mode, the edit target is m_compareSource (not in m_project.sources)
+    Source* s = (m_compareMode != CompareMode::Off && m_pending->sourceId == m_compareSource.id)
+                    ? &m_compareSource : m_project.find(m_pending->sourceId);
+    if (s) {
         if (m_pending->isTrack) {
             const Track* t = s->track(m_pending->trackId);
             m_pending->trackAfter = t ? std::optional<Track>(*t) : std::nullopt;
@@ -3218,6 +5886,7 @@ void MainWindow::commitEdit()
         }
     }
     const bool track = m_pending->isTrack;
+    const int editedFrame = m_pending->frame;
     m_undo.push_back(*m_pending);
     if (m_undo.size() > 1000) m_undo.removeFirst();
     m_redo.clear();
@@ -3225,11 +5894,85 @@ void MainWindow::commitEdit()
     setDirty(true);
     refreshAnnotations();
     refreshMarks();
+    // Targeted thumbnail update: only this frame and the frames that inherit from it change. A
+    // full rebuild here used to reset the list selection to row 0 (frame 1) while the playhead
+    // stayed on the frame the user was drawing on.
+    updateAnimThumbs(editedFrame);
+    invalidateLayerThumbs();  // per-layer thumbnails depend on the annotations just changed
+    refreshLayerPanel();
     if (track) refreshMotionGraph();
+}
+
+void MainWindow::commitLayerEdit(const QVector<Layer>& before, const QVector<Layer>& after,
+                                 const QString& activeBefore, const QString& activeAfter, bool refreshPanel)
+{
+    bool same = before.size() == after.size();
+    if (same)
+        for (qsizetype i = 0; i < before.size(); ++i)
+            if (before[i].id != after[i].id || before[i].name != after[i].name ||
+                before[i].visible != after[i].visible || before[i].locked != after[i].locked ||
+                before[i].opacity != after[i].opacity) { same = false; break; }
+    if (same && activeBefore == activeAfter) return;
+    Edit e;
+    e.isLayer = true;
+    e.layersBefore = std::make_shared<QVector<Layer>>(before);
+    e.layersAfter = std::make_shared<QVector<Layer>>(after);
+    e.activeBefore = activeBefore;
+    e.activeAfter = activeAfter;
+    m_undo.push_back(e);
+    if (m_undo.size() > 1000) m_undo.removeFirst();
+    m_redo.clear();
+    setDirty(true);
+    invalidateLayerThumbs();
+    if (refreshPanel) refreshLayerPanel();
+    refreshAnnotations();
+}
+
+void MainWindow::remapLayerId(const QString& from, const QString& to)
+{
+    if (from.isEmpty() || from == to) return;
+    auto remap = [&](std::map<int, AnnotationList>& keys) {
+        for (auto& [frame, list] : keys)
+            for (Annotation& a : list)
+                if (a.layerId == from) a.layerId = to;
+    };
+    for (Source& src : m_project.sources) remap(src.annotations);
+    if (m_project.hasSessions()) {
+        for (Session& s : m_project.sessions) {
+            for (Source& src : s.sources) remap(src.annotations);
+            for (auto& canvas : s.compareCanvases) remap(canvas);
+        }
+    }
+    remap(m_compareSource.annotations);
 }
 
 void MainWindow::applyEdit(const Edit& e, bool forward)
 {
+    if (e.isSourceFx) {
+        if (const auto& stack = forward ? e.fxAfter : e.fxBefore) applySourceFx(e.sourceId, *stack);
+        return;
+    }
+    if (e.isLoop) {
+        // A solo source's loop only means something while that source is the one viewed.
+        if (e.loopSoloId.isEmpty() || e.loopSoloId == m_soloId) setLoopState(forward ? e.loopAfter : e.loopBefore, e.loopSoloId);
+        return;
+    }
+    if (e.isLayer) {
+        const auto& layers = forward ? e.layersAfter : e.layersBefore;
+        if (layers) {
+            Session& s = layerSession();
+            s.layers = *layers;
+            const QString wanted = forward ? e.activeAfter : e.activeBefore;
+            s.activeLayerId = (!wanted.isEmpty() && s.layer(wanted)) ? wanted
+                              : (s.layers.isEmpty() ? QString() : s.layers.first().id);
+            m_layerFocusId = s.activeLayerId;
+        }
+        setDirty(true);
+        invalidateLayerThumbs();
+        refreshLayerPanel();
+        refreshAnnotations();
+        return;
+    }
     if (e.isTimeline) {
         const auto& doc = forward ? e.docAfter : e.docBefore;
         if (doc) {
@@ -3258,7 +6001,8 @@ void MainWindow::applyEdit(const Edit& e, bool forward)
         setDirty(true);
         return;
     }
-    Source* s = m_project.find(e.sourceId);
+    Source* s = (m_compareMode != CompareMode::Off && e.sourceId == m_compareSource.id)
+                    ? &m_compareSource : m_project.find(e.sourceId);
     if (!s) return;
     ++m_annotationRev;
     if (e.isNoteClips) {
@@ -3267,12 +6011,16 @@ void MainWindow::applyEdit(const Edit& e, bool forward)
         setDirty(true);
         refreshAnnotations();
         refreshMarks();
+        refreshAnimPanel();  // keys changed arbitrarily: rebuild, keeping the selection
         return;
     }
     if (e.isNote) {
         const std::optional<QString>& text = forward ? e.noteAfter : e.noteBefore;
+        const QString& title = forward ? e.noteTitleAfter : e.noteTitleBefore;
         if (text) s->notes[e.frame] = *text;
         else s->notes.erase(e.frame);
+        if (text && !title.isEmpty()) s->noteTitles[e.frame] = title;
+        else s->noteTitles.erase(e.frame);
         setDirty(true);
         const int64_t g = m_seq.globalFor(e.sourceId, e.frame, m_seq.indexAt(m_current));
         if (g >= 0 && g != m_current) goToFrame(g);
@@ -3303,11 +6051,14 @@ void MainWindow::applyEdit(const Edit& e, bool forward)
     }
     refreshAnnotations();
     refreshMarks();
+    invalidateLayerThumbs();
+    refreshLayerPanel();
     if (e.isTrack) refreshMotionGraph();
 }
 
 void MainWindow::undo()
 {
+    flushFxEdit();
     m_view->commitEdits();
     if (m_pending) commitEdit();
     if (m_undo.isEmpty()) return;
@@ -3318,6 +6069,7 @@ void MainWindow::undo()
 
 void MainWindow::redo()
 {
+    flushFxEdit();
     if (m_redo.isEmpty()) return;
     const Edit e = m_redo.takeLast();
     m_undo.push_back(e);
@@ -3327,19 +6079,28 @@ void MainWindow::redo()
 MainWindow::EditTarget MainWindow::editTarget()
 {
     EditTarget t;
+    if (isViewport3dActive() && m_viewport3d && m_viewport3d->canvas()) {
+        Source* s = ensureActive3DSource();
+        if (!s) return t;
+        t.source = s;
+        t.frame = m_current3dFrame;
+        t.size = QSizeF(std::max(1, m_viewport3d->canvas()->width()),
+                        std::max(1, m_viewport3d->canvas()->height()));
+        t.server = nullptr;
+        t.frameCount = std::max(1, s->frameCount > 0 ? s->frameCount : m_total3dFrames);
+        return t;
+    }
     const Loc loc = locate(m_current);
     if (!loc) return t;
-    if (m_view->activeSide() == 1 && m_compareMode != CompareMode::Off)
-        if (Source* b = m_project.find(m_compareId))
-            if (FrameServer* bs = m_media.server(m_compareId)) {
-                t.source = b;
-                t.frame = int(compareFrameFor(loc.rawLocal));
-                t.size = QSizeF(bs->info().width, bs->info().height);
-                t.server = bs;
-                t.frameCount = bs->frameCount();
-                t.isB = true;
-                return t;
-            }
+    // In compare mode, always edit the compare canvas (not sources A or B)
+    if (m_compareMode != CompareMode::Off) {
+        t.source = &m_compareSource;
+        t.frame = int(loc.rawLocal);
+        t.size = QSizeF(loc.server->info().width, loc.server->info().height);
+        t.server = loc.server;
+        t.frameCount = loc.server->frameCount();
+        return t;
+    }
     t.source = loc.source;
     t.frame = int(loc.rawLocal);
     t.size = QSizeF(loc.server->info().width, loc.server->info().height);
@@ -3366,8 +6127,13 @@ void MainWindow::clearCurrentFrame()
 {
     const EditTarget t = editTarget();
     if (!t) return;
+    // Keep the content of locked layers: clearing is an edit, and edits are blocked there.
+    const Session& s = layerSession();
+    AnnotationList kept;
+    for (const Source::Entry& e : t.source->renderable(t.frame, m_drawingMode))
+        if (layers::locked(s, e.annotation->layerId)) kept.append(*e.annotation);
     beginEdit(t.source->id, t.frame);
-    t.source->setExplicit(t.frame, AnnotationList{});
+    t.source->setExplicit(t.frame, kept);
     commitEdit();
 }
 
@@ -3378,7 +6144,10 @@ void MainWindow::clearAllInClip()
     if (QMessageBox::question(this, L("Clear Clip Annotations", "클립 주석 모두 삭제"),
                               L("Delete all annotations in %1?\nThis can't be undone.", "%1의 주석을 모두 삭제할까요?\n되돌릴 수 없습니다.").arg(t.source->displayName())) != QMessageBox::Yes)
         return;
-    t.source->annotations.clear();
+    // Locked layers survive the clear (same rule as the per-frame clear).
+    const Session& s = layerSession();
+    for (auto it = t.source->annotations.begin(); it != t.source->annotations.end(); ++it)
+        it->second.removeIf([&](const Annotation& a) { return !layers::locked(s, a.layerId); });
     ++m_annotationRev;
     m_undo.erase(std::remove_if(m_undo.begin(), m_undo.end(), [&](const Edit& e) { return e.sourceId == t.source->id && !e.isTrack; }), m_undo.end());
     m_redo.clear();
@@ -3387,10 +6156,31 @@ void MainWindow::clearAllInClip()
     refreshMarks();
 }
 
-void MainWindow::onAnnotationCreated(Annotation a)
+void MainWindow::onAnnotationCreated(Annotation a, const QString& layerId)
 {
+    m_justInsertedImageId.clear();  // drawing something else ends the pending image placement
     const EditTarget t = editTarget();
     if (!t) return;
+    // New drawings belong to the layer the user selected in the Layers panel, or to the one an
+    // MCP tool named explicitly.
+    const QString lid = layerId.isEmpty() ? activeLayerId() : layerId;
+    // Lock is a property of the target layer, not of whichever layer happens to be active (an
+    // MCP tool may name a different, unlocked layer explicitly).
+    if (!lid.isEmpty() && layers::locked(layerSession(), lid)) {
+        showToast(L("That layer is locked — unlock it to draw", "해당 레이어가 잠겨 있습니다 — 잠금을 해제하세요"));
+        return;
+    }
+    if (lid.isEmpty()) {
+        showToast(L("Create a layer first, then draw on it", "먼저 레이어를 만든 뒤 그리세요"));
+        return;
+    }
+    // A hidden layer is not a valid drawing target: committing there would store an annotation
+    // that is filtered out on the next refresh, looking like a lost stroke.
+    if (!layers::visible(layerSession(), lid)) {
+        showToast(L("The active layer is hidden — show it or select a visible layer", "현재 레이어가 숨겨져 있습니다 — 표시하거나 보이는 레이어를 선택하세요"));
+        return;
+    }
+    a.layerId = lid;
     const int f = t.frame;
     beginEdit(t.source->id, f);
     // Annotation clips: drawn with the same kind at this key = the same clip; otherwise a new one
@@ -3430,13 +6220,91 @@ void MainWindow::onEraseAt(QPointF mediaPoint, double radius)
 {
     const EditTarget t = editTarget();
     if (!t) return;
+    if (m_eraserMode == EraserMode::Pixel) {
+        erasePixelsAt(mediaPoint, radius);
+        return;
+    }
+    // Object mode: layer-aware, a locked layer's annotations are reported as locked and skipped.
+    // Same frame-evaluation rule as the canvas (Hold inherits, Explicit Only does not).
+    QVector<Annotation> shown;
+    collectLayerAnnotations(*t.source, t.frame, QString(), shown, true, m_drawingMode);
     QSet<QString> hits;
-    for (const Source::Entry& e : t.source->renderable(t.frame, m_drawingMode))
-        if (!e.annotation->locked && AnnotationPainter::hit(t.source->evaluated(*e.annotation, t.frame), t.size, mediaPoint, radius)) hits.insert(e.annotation->id);
+    for (const Annotation& a : shown)
+        if (!a.locked && AnnotationPainter::hit(a, t.size, mediaPoint, radius)) hits.insert(a.id);
     if (hits.isEmpty()) return;
-    // Erasing also starts a new state at the playhead, including an empty state.
-    editShownKey([&](AnnotationList& list) { list.removeIf([&](const Annotation& a) { return hits.contains(a.id); }); }, false);
+    editShownKey([&](AnnotationList& list) {
+        list.removeIf([&](const Annotation& a) { return hits.contains(a.id); });
+    }, false);
     m_eraseOpen = true;
+}
+
+void MainWindow::erasePixelsAt(const QPointF& mediaPoint, double radius)
+{
+    const EditTarget t = editTarget();
+    if (!t) return;
+    const QSizeF media(t.size);
+    if (media.isEmpty()) return;
+    const Session& s = layerSession();
+    const double r2 = radius * radius;
+
+    // Strokes are cut into runs of points outside the eraser circle; everything else is removed
+    // whole, exactly like object mode (there is no meaningful sub-pixel part of a rectangle).
+    editShownKey([&](AnnotationList& list) {
+        AnnotationList out;
+        out.reserve(list.size());
+        for (Annotation& a : list) {
+            if (layers::locked(s, a.layerId)) {
+                out.append(a);
+                continue;
+            }
+            if (a.type != QLatin1String("stroke")) {
+                if (!AnnotationPainter::hit(a, media, mediaPoint, radius)) out.append(a);
+                continue;
+            }
+            const bool hasPressure = a.pressures.size() == a.points.size();
+            AnnotationList runs;
+            QVector<QPointF> runPoints;
+            QVector<float> runPressure;
+            bool firstRun = true;
+            auto flush = [&] {
+                if (runPoints.size() >= 2) {
+                    Annotation piece = a;
+                    piece.id = firstRun ? a.id : Annotation::newId();
+                    firstRun = false;
+                    piece.points = runPoints;
+                    piece.pressures = hasPressure ? runPressure : QVector<float>();
+                    runs.append(piece);
+                }
+                runPoints.clear();
+                runPressure.clear();
+            };
+            for (qsizetype i = 0; i < a.points.size(); ++i) {
+                // Annotation-local normalised point -> media pixels (same mapping as the painter).
+                const QPointF p((a.points[i].x() * a.scale + a.tx) * media.width(),
+                                (a.points[i].y() * a.scale + a.ty) * media.height());
+                const double dx = p.x() - mediaPoint.x(), dy = p.y() - mediaPoint.y();
+                if (dx * dx + dy * dy <= r2) {  // inside the eraser: cut here
+                    flush();
+                    continue;
+                }
+                runPoints.append(a.points[i]);
+                if (hasPressure) runPressure.append(a.pressures[i]);
+            }
+            flush();
+            out += runs;
+        }
+        list = std::move(out);
+    }, false);
+    m_eraseOpen = true;
+}
+
+void MainWindow::setEraserMode(EraserMode mode, bool persist)
+{
+    m_eraserMode = mode;
+    if (persist) QSettings().setValue("eraser/mode", int(mode));
+    showToast(mode == EraserMode::Pixel ? L("Pixel eraser · cuts strokes", "픽셀 지우개 · 획을 잘라 지웁니다")
+                                        : L("Object eraser · removes whole annotations", "개체 지우개 · 주석 전체를 지웁니다"),
+             1800);
 }
 
 void MainWindow::onAnnotationsEdited(QVector<Annotation> modified)
@@ -3498,12 +6366,22 @@ void MainWindow::pasteClipboard()
 {
     const EditTarget t = editTarget();
     if (!t || m_clipboard.isEmpty()) return;
+    const QString lid = activeLayerId();
+    if (lid.isEmpty() || !layers::visible(layerSession(), lid)) {
+        showToast(L("The active layer is hidden — select a visible layer to paste", "현재 레이어가 숨겨져 있습니다 — 보이는 레이어를 선택하세요"));
+        return;
+    }
+    if (layers::locked(layerSession(), lid)) {
+        showToast(L("The active layer is locked — unlock it to paste", "현재 레이어가 잠겨 있습니다 — 잠금을 해제하세요"));
+        return;
+    }
     const int f = t.frame;
     beginEdit(t.source->id, f);
     AnnotationList& list = m_continueDrawing ? t.source->editable(f, m_drawingMode) : t.source->annotations[f];
     QStringList ids;
     for (Annotation a : m_clipboard) {
         a.id = Annotation::newId();
+        a.layerId = lid;  // pasted content lands on the active layer
         ids << a.id;
         list.append(a);
     }
@@ -3526,21 +6404,78 @@ void MainWindow::deleteContextual()
         return;
     }
     if (m_view->isEditingText()) return;
+    if (m_deleteContext == DeleteContext::Sources && deleteSelectedSources()) return;
+    if (m_deleteContext == DeleteContext::Notes && deleteListedNote()) return;
     const QStringList ids = m_view->selectedIds();
     if (!ids.isEmpty()) {
         removeAnnotations(ids);
         m_view->clearSelection();
     } else if (!m_selectedTrackId.isEmpty() && (m_view->tool() == Tool::Track || m_view->tool() == Tool::Select)) {
         deleteTrack(m_selectedTrackId);
-    } else {
-        clearCurrentFrame();
     }
+    // With nothing selected Delete no longer clears the whole frame: that silently destroyed
+    // inherited content that belongs to earlier keys. Use the explicit "Clear Frame" action
+    // (Edit menu / canvas context menu) when a frame really should be emptied.
+}
+
+bool MainWindow::deleteSelectedSources()
+{
+    if (!m_tree || !m_tree->isVisible()) return false;
+    QStringList ids;
+    for (QTreeWidgetItem* it : m_tree->selectedItems())
+        if (it->data(0, RoleKind).toString() == "source") ids << it->data(0, RoleId).toString();
+    if (ids.isEmpty()) return false;
+    for (const QString& id : ids) removeSource(id);  // asks first when a source has annotations
+    m_deleteContext = DeleteContext::View;
+    return true;
+}
+
+bool MainWindow::deleteListedNote()
+{
+    if (!m_notesList || !m_notesDock || !m_notesDock->isVisible()) return false;
+    QString id = m_deleteNoteSource;
+    int frame = m_deleteNoteFrame;
+    if (!m_notesList->cardFor(id, frame)) {
+        id = m_notesList->currentSourceId();
+        frame = m_notesList->currentFrame();
+    }
+    if (!m_notesList->cardFor(id, frame)) return false;
+    if (id == m_noteSource && frame == m_noteFrame) m_noteDirty = false;
+    setNote(id, frame, QString(), QString());  // undoable
+    return true;
+}
+
+void MainWindow::deleteAnimFrame()
+{
+    if (m_soloId.isEmpty() || !m_animList) return;
+    Source* src = m_project.find(m_soloId);
+    if (!src || src->media.kind != MediaRef::Kind::Canvas) return;
+    if (src->frameCount <= 1) {
+        showToast(L("A canvas must keep at least one frame", "캔버스에는 프레임이 하나 이상 있어야 합니다"));
+        return;
+    }
+    const QListWidgetItem* item = m_animList->currentItem();
+    if (!item) return;
+    if (item->data(Qt::UserRole).typeId() == QMetaType::QString) return;  // the "+ Add Frame" tile
+    const int frame = int(item->data(Qt::UserRole).toLongLong());
+    const int last = int(src->frameCount) - 1;
+    if (frame < 0 || frame > last) return;
+    if (!editNoteClips(src->id, [frame](Source& s, int) { return s.deleteFrame(frame); },
+                       L("Delete Frame", "프레임 삭제")))
+        return;
+    // Shrink the frame source too, then rebuild the sequence so the playhead and the ruler agree.
+    if (FrameServer* srv = m_media.server(m_soloId)) srv->setFrameCount(src->frameCount);
+    rebuildSequence();
+    refreshAnimPanel();
+    goToFrame(std::min<int64_t>(frame, src->frameCount - 1));
+    showToast(L("Frame %1 deleted", "%1 프레임을 삭제했습니다").arg(frame + 1));
 }
 
 void MainWindow::setOnion(bool on)
 {
     m_onion = on;
     m_onionBtn->setChecked(on);
+    if (m_onionAction) m_onionAction->setChecked(on);
     QSettings().setValue("onion/on", on);
     refreshAnnotations();
     showToast(on ? L("Onion skin on", "어니언 스킨 켜짐") : L("Onion skin off", "어니언 스킨 꺼짐"), 1600);
@@ -3575,11 +6510,20 @@ void MainWindow::joinSelectionToTrack(bool detach)
 
 bool MainWindow::eventFilter(QObject* obj, QEvent* event)
 {
-    if (m_noteEdit && obj == m_noteEdit) {
-        // Frame note editor: Ctrl+Enter saves, leaving the field saves too.
+    if (obj == m_bottomBar && event->type() == QEvent::Resize) fitTransportBar();
+    if (m_noteEdit && (obj == m_noteEdit || obj == m_noteTitle)) {
+        // Frame note editor: Ctrl+Enter saves (Enter too in the title), leaving the editor saves too.
+        if (event->type() == QEvent::ShortcutOverride) {
+            // The window's own Enter shortcut (confirm image insert) must not take the title's Enter.
+            auto* k = static_cast<QKeyEvent*>(event);
+            if (k->key() == Qt::Key_Return || k->key() == Qt::Key_Enter) {
+                event->accept();
+                return true;
+            }
+        }
         if (event->type() == QEvent::KeyPress) {
             auto* k = static_cast<QKeyEvent*>(event);
-            if ((k->key() == Qt::Key_Return || k->key() == Qt::Key_Enter) && (k->modifiers() & Qt::ControlModifier)) {
+            if ((k->key() == Qt::Key_Return || k->key() == Qt::Key_Enter) && ((k->modifiers() & Qt::ControlModifier) || obj == m_noteTitle)) {
                 commitNoteEditor();
                 return true;
             }
@@ -3591,7 +6535,8 @@ bool MainWindow::eventFilter(QObject* obj, QEvent* event)
                 return true;
             }
         } else if (event->type() == QEvent::FocusOut) {
-            commitNoteEditor();
+            QWidget* next = QApplication::focusWidget();
+            if (next != m_noteEdit && next != m_noteTitle) commitNoteEditor();  // title <-> body is not leaving
         }
         return QMainWindow::eventFilter(obj, event);
     }
@@ -3610,6 +6555,215 @@ bool MainWindow::eventFilter(QObject* obj, QEvent* event)
     return QMainWindow::eventFilter(obj, event);
 }
 
+// ================================================================== plugins
+
+void MainWindow::initPluginHost()
+{
+    if (m_plugins) return;
+    m_plugins = new charonos::plugins::PluginHost(this);
+    m_plugins->setMainWindow(this);
+    m_plugins->setContextProvider([this] {
+        charonos::plugins::HostContext ctx;
+        ctx.currentFrame = m_current;
+        ctx.totalFrames = m_seq.total;
+        ctx.fps = viewFps();
+        ctx.playing = m_playing;
+        ctx.projectName = m_projectPath.isEmpty()
+                              ? m_project.timeline.name
+                              : QFileInfo(m_projectPath).completeBaseName();
+        ctx.sessionName = m_project.timeline.name;
+        for (const Source& s : m_project.sources) {
+            charonos::plugins::SourceMeta meta;
+            meta.id = s.id;
+            meta.fileName = s.displayName();
+            if (FrameServer* srv = m_media.server(s.id)) {
+                const MediaInfo& info = srv->info();
+                meta.width = info.width;
+                meta.height = info.height;
+                meta.fps = info.fps;
+                meta.frameCount = info.frameCount;
+                meta.duration = info.duration;
+                meta.codec = info.codec;
+                meta.pixelFormat = info.pixelFormat;
+                meta.decoderName = info.decoderName;
+                meta.variableFrameRate = info.variableFrameRate;
+                meta.hasAudio = info.hasAudio;
+                meta.startTime = info.startTime();
+            }
+            ctx.sources.append(meta);
+        }
+        return ctx;
+    });
+    m_plugins->setToolCaller([this](const QString& name, const QJsonObject& args, QString* error) {
+        return runTool(name, args, error);
+    });
+    connect(m_plugins, &charonos::plugins::PluginHost::messageRequested, this, [this](const QString& msg) {
+        showToast(msg, 3000);
+    });
+    // Annotation rendering preference is host-global (not plugin-namespaced) so the plugin can
+    // toggle a real effect through the public API and the choice survives a restart.
+    AnnotationPainter::setAntialiasing(QSettings().value(QStringLiteral("annotations/antialiasing"), true).toBool());
+    m_plugins->discover();
+    syncOfficialPlugins(false);
+    connect(m_plugins, &charonos::plugins::PluginHost::pluginsChanged, this, [this] {
+        syncOfficialPlugins(true);
+    });
+    // Load enabled plugins after the event loop starts. Opening the manager only discovers;
+    // this deferred path is what restores installed/enabled plugins on every launch.
+    m_plugins->scheduleInitialize();
+}
+
+bool MainWindow::isViewport3dActive() const
+{
+    return m_viewerStack && m_viewport3d && m_viewerStack->currentWidget() == m_viewport3d;
+}
+
+void MainWindow::setViewport3dActive(bool active)
+{
+    if (!m_viewerStack || !m_viewport3d || !m_view) return;
+    if (active && !m_viewport3dPluginEnabled) return;
+    if (!active && m_viewport3d->canvas()) m_viewport3d->canvas()->commitEdits();
+    m_viewerStack->setCurrentWidget(active ? static_cast<QWidget*>(m_viewport3d) : static_cast<QWidget*>(m_view));
+    if (m_viewport3dWindowAction) m_viewport3dWindowAction->setChecked(active);
+    if (active && m_viewport3d->canvas()) {
+        m_viewport3d->canvas()->setTool(m_view->tool());
+        m_viewport3d->canvas()->setBrush(m_color, m_brushSize, m_brushOpacity);
+        m_viewport3d->canvas()->setPenSettings(m_penSettings);
+        m_viewport3d->canvas()->setTextSize(m_textSize);
+        sync3DTimelineRange();
+        refreshAnnotations();
+        m_viewport3d->canvas()->setFocus();
+    } else if (!active) {
+        if (m_timeline) m_timeline->setFrameCount(m_seq.total);
+    }
+}
+
+void MainWindow::syncOfficialPlugins(bool userToggled)
+{
+    bool timelineOn = false;
+    bool trackingOn = false;
+    bool viewport3dOn = false;
+    bool mayaOn = false;
+    if (m_plugins) {
+        if (const auto* rec = m_plugins->find(QStringLiteral("org.charonos.timeline")))
+            timelineOn = rec->enabled;
+        if (const auto* rec = m_plugins->find(QStringLiteral("org.charonos.tracking")))
+            trackingOn = rec->enabled;
+        if (const auto* rec = m_plugins->find(QStringLiteral("org.charonos.viewport3d")))
+            viewport3dOn = rec->enabled;
+        if (const auto* rec = m_plugins->find(QStringLiteral("org.charonos.maya")))
+            mayaOn = rec->enabled;
+    }
+
+    const bool timelineTurnedOn = timelineOn && !m_timelinePluginEnabled;
+    const bool trackingTurnedOn = trackingOn && !m_trackingPluginEnabled;
+    const bool viewport3dTurnedOn = viewport3dOn && !m_viewport3dPluginEnabled;
+    const bool mayaTurnedOn = mayaOn && !m_mayaPluginEnabled;
+    m_timelinePluginEnabled = timelineOn;
+    m_trackingPluginEnabled = trackingOn;
+    m_viewport3dPluginEnabled = viewport3dOn;
+    m_mayaPluginEnabled = mayaOn;
+
+    // ---- Timeline official plugin ----
+    if (m_timelineMenu) {
+        m_timelineMenu->menuAction()->setVisible(timelineOn);
+        for (QAction* a : m_timelineMenu->actions()) a->setEnabled(timelineOn);
+    }
+    if (m_timelineWindowAction) {
+        m_timelineWindowAction->setVisible(timelineOn);
+        m_timelineWindowAction->setEnabled(timelineOn);
+    }
+    if (m_editorDock) {
+        if (!timelineOn) {
+            m_editorDock->hide();
+        } else if (userToggled && timelineTurnedOn) {
+            m_editorDock->show();
+            m_editorDock->raise();
+            refreshTimelineEditor(true);
+        } else if (!userToggled) {
+            m_editorDock->setVisible(QSettings().value("layout/timelineVisible", false).toBool());
+        }
+    }
+
+    // ---- Tracking official plugin ----
+    if (m_trackMenu) {
+        m_trackMenu->menuAction()->setVisible(trackingOn);
+        for (QAction* a : m_trackMenu->actions()) a->setEnabled(trackingOn);
+    }
+    if (m_trackingWindowAction) {
+        m_trackingWindowAction->setVisible(trackingOn);
+        m_trackingWindowAction->setEnabled(trackingOn);
+    }
+    if (m_trackerToolAction) {
+        m_trackerToolAction->setVisible(trackingOn);
+        m_trackerToolAction->setEnabled(trackingOn);
+    }
+    if (!trackingOn) {
+        if (m_trackingManager) m_trackingManager->hide();
+        if (m_view && m_view->tool() == Tool::Track) setTool(Tool::Select);
+        if (m_view) m_view->setShowTracks(false);
+    } else {
+        if (m_view && m_showTracksAction) m_view->setShowTracks(m_showTracksAction->isChecked());
+        if (userToggled && trackingTurnedOn && m_trackingManager) {
+            m_trackingManager->show();
+            m_trackingManager->raise();
+            refreshTrackingManager();
+        }
+    }
+
+    // ---- 3D Viewport official plugin ----
+    if (m_viewport3dWindowAction) {
+        m_viewport3dWindowAction->setVisible(viewport3dOn);
+        m_viewport3dWindowAction->setEnabled(viewport3dOn);
+        if (!viewport3dOn) m_viewport3dWindowAction->setChecked(false);
+    }
+    if (!viewport3dOn) {
+        if (isViewport3dActive()) setViewport3dActive(false);
+    } else if (userToggled && viewport3dTurnedOn) {
+        showToast(L("3D Viewport enabled · Use Window → 3D Viewport or New Project → 3D Animation",
+                    "3D 뷰포트가 활성화되었습니다 · 창 → 3D 뷰포트 또는 새 프로젝트 → 3D 애니메이션을 사용하세요"), 3600);
+    }
+
+    // ---- Maya official plugin ----
+    if (m_mayaMenu) {
+        m_mayaMenu->menuAction()->setVisible(mayaOn);
+        for (QAction* a : m_mayaMenu->actions()) a->setEnabled(mayaOn);
+    }
+    if (!mayaOn) {
+        if (m_mayaBridge) m_mayaBridge->stop();
+        syncMayaReceiveUi(false);
+    } else {
+        if (!userToggled && !Platform::isAndroid() && QSettings().value("maya/receiveEnabled", false).toBool())
+            setMayaReceiveEnabled(true, false);
+        if (userToggled && mayaTurnedOn) {
+            showToast(L("Maya plugin enabled · Use the top Maya menu",
+                        "Maya 플러그인이 활성화되었습니다 · 상단 Maya 메뉴를 사용하세요"), 3600);
+        }
+    }
+}
+
+void MainWindow::showPluginManager()
+{
+    initPluginHost();
+    if (!m_pluginPopup) {
+        auto* popup = new charonos::plugins::PluginManagerDock(m_plugins, nullptr);
+        popup->setWindowFlags(Qt::Window | Qt::WindowCloseButtonHint);
+        popup->setAttribute(Qt::WA_DeleteOnClose);
+        popup->setWindowTitle(L("Plugins", "플러그인"));
+        popup->setObjectName(QStringLiteral("PluginManagerPopup"));
+        popup->setMinimumSize(780, 520);
+        popup->resize(1040, 680);
+        connect(popup, &QObject::destroyed, this, [this] { m_pluginPopup.clear(); });
+        m_pluginPopup = popup;
+    }
+    if (m_pluginPopup) {
+        const QPoint center = mapToGlobal(rect().center());
+        m_pluginPopup->move(center.x() - m_pluginPopup->width() / 2, center.y() - m_pluginPopup->height() / 2);
+        m_pluginPopup->show();
+        m_pluginPopup->raise();
+        m_pluginPopup->activateWindow();
+    }
+}
 // ================================================================== tracking
 
 void MainWindow::buildTrackingManager()
@@ -3953,68 +7107,81 @@ void MainWindow::jumpBookmark(int direction)
     }
 }
 
+MainWindow::LoopState MainWindow::loopStateOf(const QString& soloId) const
+{
+    if (soloId.isEmpty() || soloId != m_soloId)
+        return { m_project.timeline.loopEnabled, m_project.timeline.loopIn, m_project.timeline.loopOut };
+    return { m_soloLoop, m_soloIn, m_soloOut };
+}
+
+void MainWindow::setLoopState(const LoopState& s, const QString& soloId)
+{
+    if (soloId.isEmpty()) {
+        m_project.timeline.loopEnabled = s.on;
+        m_project.timeline.loopIn = int(s.in);
+        m_project.timeline.loopOut = int(s.out);
+        setDirty(true);  // saved with the project
+    } else if (soloId == m_soloId) {
+        m_soloLoop = s.on;
+        m_soloIn = s.in;
+        m_soloOut = s.out;
+    }
+    updateLoopUi();
+    refreshTimelineEditor();
+}
+
+void MainWindow::commitLoopOf(const LoopState& next, const QString& soloId)
+{
+    m_view->commitEdits();
+    if (m_pending) commitEdit();
+    const LoopState before = loopStateOf(soloId);
+    if (next == before) {
+        updateLoopUi();
+        return;
+    }
+    Edit e;
+    e.isLoop = true;
+    e.loopSoloId = soloId;
+    e.loopBefore = before;
+    e.loopAfter = next;
+    m_undo.push_back(e);
+    if (m_undo.size() > 1000) m_undo.removeFirst();
+    m_redo.clear();
+    setLoopState(next, soloId);
+}
+
 void MainWindow::setLoopIn()
 {
     if (m_seq.total <= 0) return;
-    if (m_soloId.isEmpty()) {
-        TimelineDoc& t = m_project.timeline;
-        t.loopIn = int(m_current);
-        if (t.loopOut <= t.loopIn) t.loopOut = int(m_seq.total - 1);
-        t.loopEnabled = true;
-        setDirty(true);
-    } else {
-        m_soloIn = m_current;
-        if (m_soloOut <= m_soloIn) m_soloOut = m_seq.total - 1;
-        m_soloLoop = true;
-    }
-    updateLoopUi();
+    LoopState s = loopState();
+    s.in = m_current;
+    if (s.out <= s.in) s.out = m_seq.total - 1;
+    s.on = true;
+    commitLoop(s);
 }
 
 void MainWindow::setLoopOut()
 {
     if (m_seq.total <= 0) return;
-    if (m_soloId.isEmpty()) {
-        TimelineDoc& t = m_project.timeline;
-        t.loopOut = int(m_current);
-        if (t.loopIn >= t.loopOut) t.loopIn = 0;
-        t.loopEnabled = true;
-        setDirty(true);
-    } else {
-        m_soloOut = m_current;
-        if (m_soloIn >= m_soloOut) m_soloIn = 0;
-        m_soloLoop = true;
-    }
-    updateLoopUi();
+    LoopState s = loopState();
+    s.out = m_current;
+    if (s.in >= s.out) s.in = 0;
+    s.on = true;
+    commitLoop(s);
 }
 
 void MainWindow::clearLoop()
 {
-    if (m_soloId.isEmpty()) {
-        m_project.timeline.loopEnabled = false;
-        m_project.timeline.loopIn = m_project.timeline.loopOut = 0;
-        setDirty(true);
-    } else {
-        m_soloLoop = false;
-        m_soloIn = m_soloOut = 0;
-    }
-    updateLoopUi();
+    commitLoop(LoopState{});
 }
 
 void MainWindow::toggleLoop()
 {
+    LoopState s = loopState();
     // With no endpoints yet, enabling the loop means the full sequence.
-    if (!loopEnabled() && m_seq.total > 1) {
-        if (m_soloId.isEmpty() && m_project.timeline.loopIn == 0 && m_project.timeline.loopOut == 0)
-            m_project.timeline.loopOut = int(m_seq.total - 1);
-        else if (!m_soloId.isEmpty() && m_soloIn == 0 && m_soloOut == 0) m_soloOut = m_seq.total - 1;
-    }
-    if (m_soloId.isEmpty()) {
-        m_project.timeline.loopEnabled = !m_project.timeline.loopEnabled;
-        setDirty(true);
-    } else {
-        m_soloLoop = !m_soloLoop;
-    }
-    updateLoopUi();
+    if (!s.on && m_seq.total > 1 && s.in == 0 && s.out == 0) s.out = m_seq.total - 1;
+    s.on = !s.on;
+    commitLoop(s);
 }
 
 void MainWindow::updateLoopUi()
@@ -4029,6 +7196,7 @@ void MainWindow::updateLoopUi()
 
 void MainWindow::setTool(Tool tool)
 {
+    if (tool == Tool::Track && !m_trackingPluginEnabled) return;
     const bool pen = tool == Tool::Pencil || tool == Tool::Pen || tool == Tool::Highlighter;
     if (pen) { m_penStyle = tool; QSettings().setValue("penStyle", int(tool)); }
     if (m_penButton) {
@@ -4036,6 +7204,7 @@ void MainWindow::setTool(Tool tool)
         m_penButton->setToolTip(L("Pen · right-click to choose Pencil / Pen / Highlighter. Shift: straight stroke", "펜 · 우클릭: 연필 / 펜 / 형광펜 선택. Shift: 직선"));
     }
     m_view->setTool(tool);
+    if (m_viewport3d && m_viewport3d->canvas()) m_viewport3d->canvas()->setTool(tool);
     for (auto it = m_toolButtons.begin(); it != m_toolButtons.end(); ++it) it.value()->setChecked(it.key() == tool || (it.key() == Tool::Pencil && pen));
 }
 
@@ -4048,6 +7217,7 @@ void MainWindow::setColor(const QColor& color)
     }
     m_color = color;
     m_view->setBrush(m_color, m_brushSize, m_brushOpacity);
+    if (m_viewport3d && m_viewport3d->canvas()) m_viewport3d->canvas()->setBrush(m_color, m_brushSize, m_brushOpacity);
     m_swatch->setIcon(swatchIcon(color));
     QSettings().setValue("noteColor", color.name());
 }
@@ -4056,6 +7226,7 @@ void MainWindow::setBrushSize(double size)
 {
     m_brushSize = size;
     m_view->setBrush(m_color, m_brushSize, m_brushOpacity);
+    if (m_viewport3d && m_viewport3d->canvas()) m_viewport3d->canvas()->setBrush(m_color, m_brushSize, m_brushOpacity);
     QSettings().setValue("brushSize", size);
 }
 
@@ -4149,6 +7320,48 @@ bool MainWindow::compareAudioFromB() const
     return !(seg && has(seg->sourceId)) && has(m_compareId);
 }
 
+bool MainWindow::compareAudioBoth() const
+{
+    return m_compareAudio == CompareAudio::Both && m_compareMode != CompareMode::Off && m_media.server(m_compareId);
+}
+
+std::shared_ptr<const AudioMix> MainWindow::compareBothMix()
+{
+    if (!compareAudioBoth()) return {};
+    const Loc loc = locate(m_current);
+    if (!loc || m_seq.total <= 0) return {};
+    auto mix = std::make_shared<AudioMix>();
+    const double fps = std::max(1.0, viewFps());
+    mix->fps = fps;
+    const int64_t total = m_seq.total;
+    // -3 dB each so summing A and B does not clip.
+    const double gain = dbToGain(-3.0);
+    auto addClip = [&mix, total, gain](const std::shared_ptr<AudioClip>& clip, FrameServer* srv,
+                                       const std::function<double(int64_t)>& timeFor) {
+        if (!clip || !srv) return;
+        AudioMix::Item item;
+        item.pcm = clip;
+        item.start = 0;
+        item.count = total;
+        item.times.resize(size_t(total) + 1);
+        // Each sequence frame maps to the moment of its own source time (VFR-safe), so the
+        // clip keeps its real speed instead of being stretched to the frame grid.
+        for (int64_t k = 0; k <= total; ++k) item.times[size_t(k)] = timeFor(k);
+        item.gain = gain;
+        mix->items.push_back(std::move(item));
+    };
+    // A (the master clock) at its own position...
+    auto aIt = m_audioClips.find(loc.source->id);
+    if (aIt != m_audioClips.end() && aIt->second)
+        addClip(aIt->second, loc.server, [&loc](int64_t k) { return loc.server->info().timeOf(k); });
+    // ...and B where the comparison shows it (the same mapping the B picture uses).
+    auto bIt = m_audioClips.find(m_compareId);
+    if (bIt != m_audioClips.end() && bIt->second)
+        addClip(bIt->second, m_media.server(m_compareId),
+                [this](int64_t k) { return compareClockFor(k); });
+    return mix;
+}
+
 void MainWindow::syncAudio(bool force)
 {
     if (!m_playing || m_stepped || !m_audio.available()) return;
@@ -4168,6 +7381,31 @@ void MainWindow::syncAudio(bool force)
         if (restart) {
             m_audio.playMix(mix, t, 1.0);
             m_audioPlayingId = QStringLiteral("#mix");
+        }
+        return;
+    }
+    if (compareAudioBoth()) {
+        // Both: A and B as a single mix on A's clock (see compareBothMix). Build the mix only
+        // when (re)starting: rebuilding its per-frame tables on every tick is expensive.
+        const Loc loc = locate(m_current);
+        const bool pictureUp = !loc || m_shownKey == loc.source->id + ':' + QString::number(loc.local);
+        if (!pictureUp) {
+            if (m_audio.isPlaying()) m_audio.stop();
+            m_audioPlayingId.clear();
+            return;
+        }
+        const double t = m_current / viewFps();
+        bool restart = force || !m_audio.playingMix();
+        if (!restart) restart = std::abs(m_audio.position() - t) > std::max(0.08, 1.5 / viewFps());
+        if (restart) {
+            const std::shared_ptr<const AudioMix> mix = compareBothMix();
+            if (!mix || mix->empty()) {
+                if (m_audio.isPlaying()) m_audio.stop();
+                m_audioPlayingId.clear();
+                return;
+            }
+            m_audio.playMix(mix, t, 1.0);
+            m_audioPlayingId = QStringLiteral("#compareboth");
         }
         return;
     }
@@ -4232,10 +7470,38 @@ void MainWindow::refreshWaveform()
             peak = std::max({ peak, std::abs(int(clip.pcm[size_t(s) * 2])), std::abs(int(clip.pcm[size_t(s) * 2 + 1])) });
         return std::pow(peak / 32768.0f, 0.6f);  // gentle curve so quiet dialogue is still visible next to loud hits
     };
+    if (m_seq.total > 0 && compareAudioBoth()) {
+        // Both: the loudest of A and B under each A frame (what the mix plays together).
+        peaks.fill(0.0f, m_seq.total);
+        auto bIt = m_audioClips.find(m_compareId);
+        const AudioClip* bClip = bIt != m_audioClips.end() ? bIt->second.get() : nullptr;
+        for (const Sequence::Segment& seg : m_seq.segments) {
+            auto aIt = m_audioClips.find(seg.sourceId);
+            FrameServer* as = m_media.server(seg.sourceId);
+            for (int64_t local = 0; local < seg.count; ++local) {
+                float v = 0;
+                if (aIt != m_audioClips.end() && aIt->second && as) {
+                    const MediaInfo& ai = as->info();
+                    const int64_t src = seg.offset + local;
+                    v = std::max(v, peakOf(*aIt->second, ai.timeOf(src), ai.timeOf(src + 1)));
+                }
+                if (bClip) v = std::max(v, peakOf(*bClip, compareClockFor(local), compareClockFor(local + 1)));
+                peaks[qsizetype(seg.start + local)] = v;
+                any = any || v > 0.002f;
+            }
+        }
+        applyWaveform(any ? peaks : QVector<float>());
+        return;
+    }
     if (m_seq.total > 0 && compareAudioFromB()) {
         // Comparing with B's sound: show what is heard under each A frame.
-        const AudioClip& clip = *m_audioClips.at(m_compareId);
-        const MediaInfo& bi = m_media.server(m_compareId)->info();
+        auto bIt = m_audioClips.find(m_compareId);
+        FrameServer* bs = m_media.server(m_compareId);
+        if (bIt == m_audioClips.end() || !bIt->second || !bs) {
+            applyWaveform({});  // B has no audio (or is gone): flat waveform, no null deref
+            return;
+        }
+        const AudioClip& clip = *bIt->second;
         peaks.fill(0.0f, m_seq.total);
         for (const Sequence::Segment& seg : m_seq.segments)
             for (int64_t local = 0; local < seg.count; ++local) {
@@ -4298,6 +7564,12 @@ void MainWindow::playPendingScrubSound()
     const Loc loc = locate(m_current);
     if (!loc || m_shownKey != loc.source->id + ':' + QString::number(loc.local)) return;
     m_scrubSoundPending = false;
+    if (compareAudioBoth()) {
+        // Both: scrub the A+B mix, not just A.
+        const std::shared_ptr<const AudioMix> mix = compareBothMix();
+        if (mix && !mix->empty()) m_audio.snippetMix(mix, m_current / viewFps(), std::max(0.045, 1.0 / viewFps()));
+        return;
+    }
     const AudioTarget t = audioTarget();
     if (t.clip) m_audio.snippet(t.clip, t.videoSec, std::max(0.045, 1.0 / viewFps()));
 }
@@ -4368,6 +7640,18 @@ void MainWindow::addSourceActions(QMenu& menu, const QString& id, int timelineRo
                 const int seg = m_seq.indexOfClip(clipUid);
                 if (seg >= 0) goToFrame(m_seq.segments[seg].start);
             });
+        menu.addSeparator();
+    }
+    if (online && !s->media.isModel3D()) {
+        // Stage 4: the media's own fx, for every clip of it and the source viewed alone.
+        QMenu* fx = menu.addMenu(L("Source Adjustments (fx)", "소스 보정 (fx)"));
+        fx->setObjectName("SourceFxMenu");
+        fillFxMenu(fx, {}, id, QStringLiteral("SourceFx"));
+        fx->addSeparator();
+        fx->addAction(L("Adjustments Panel", "보정 패널 열기"), this, [this] {
+            setPanelVisible(m_fxDock, true);
+            if (m_fxTargetBox) m_fxTargetBox->setCurrentIndex(1);
+        });
         menu.addSeparator();
     }
     if (clipUid.isEmpty()) {
@@ -4554,6 +7838,7 @@ void MainWindow::showViewportMenu(QPoint global, QString noteId, QString trackId
         { Tool::Track, "target", L("Tracker\tM", "트래커\tM") },
     };
     for (const auto& [tool, icon, label] : list) {
+        if (tool == Tool::Track && !m_trackingPluginEnabled) continue;
         const Tool t = tool;
         QAction* a = tools->addAction(Icons::icon(icon), label, this, [this, t] { setTool(t); });
         a->setCheckable(true);
@@ -4569,7 +7854,7 @@ void MainWindow::showViewportMenu(QPoint global, QString noteId, QString trackId
     const QList<std::tuple<CompareMode, QString>> modes = {
         { CompareMode::Off, L("Off", "끄기") },       { CompareMode::Wipe, L("Wipe", "와이프") },
         { CompareMode::SideBySide, L("Side by Side", "좌우") }, { CompareMode::TopBottom, L("Top / Bottom", "위아래") },
-        { CompareMode::Blend, L("Blend", "겹쳐 보기") },
+        { CompareMode::Blend, L("Blend", "겹쳐 보기") }, { CompareMode::Grid, L("4-Up Grid", "4분할") },
     };
     for (const auto& [mode, label] : modes) {
         const CompareMode m = mode;
@@ -4604,6 +7889,14 @@ void MainWindow::showViewportMenu(QPoint global, QString noteId, QString trackId
     menu.addAction(Icons::icon("bookmark"), marked ? L("Remove Bookmark\tK", "북마크 삭제\tK") : L("Add Bookmark\tK", "북마크 추가\tK"), this,
                    [this] { toggleBookmark(); });
     menu.addAction(L("Export Frame...\tCtrl+Shift+E", "현재 프레임 저장...\tCtrl+Shift+E"), this, [this] { exportCurrentFrame(); });
+    {
+        // Item #33: the note of this frame, from the viewer.
+        const EditTarget nt = editTarget();
+        if (nt && nt.source->notes.count(nt.frame))
+            menu.addAction(Icons::icon("notes"), L("View Frame Note", "프레임 메모 보기"), this, [this] { viewCurrentFrameNote(); });
+        else
+            menu.addAction(Icons::icon("notes"), L("Add Frame Note...\tCtrl+Shift+N", "프레임 메모 추가...\tCtrl+Shift+N"), this, [this] { writeCurrentFrameNote(true); });
+    }
     menu.addSeparator();
     menu.addAction(Icons::icon("fit"), L("Fit to View\tF", "화면에 맞추기\tF"), this, [this] { m_view->fitToView(); });
     menu.addAction(L("Actual Size\tCtrl+1", "실제 크기\tCtrl+1"), this, [this] { m_view->setZoom(1.0); });
@@ -4642,6 +7935,11 @@ void MainWindow::showTimelineMenu(int64_t frame, QPoint global)
         goToFrame(frame);
         toggleBookmark();
     });
+    if (m_splitAction && m_editor) {
+        // Same command as Edit > Split Clips at Playhead (Ctrl+B), so the shortcut hint follows it.
+        menu.addSeparator();
+        menu.addAction(m_splitAction);
+    }
     menu.addSeparator();
     menu.addAction(L("Playback FPS...  %1", "재생 FPS...  %1").arg(viewFps(), 0, 'f', 3), this, [this] {
         bool ok = false;
@@ -4665,11 +7963,31 @@ void MainWindow::openStrokePanel(QPoint global)
     m_strokePanel->popupAt(global);
 }
 
+void MainWindow::applyPenSettings(const PenSettings& settings)
+{
+    m_penSettings = settings.normalized();
+    m_view->setPenSettings(m_penSettings);
+    if (m_viewport3d && m_viewport3d->canvas()) m_viewport3d->canvas()->setPenSettings(m_penSettings);
+}
+
+void MainWindow::openPenSettings(QPoint global)
+{
+    if (!m_penPanel) {
+        m_penPanel = new PenSettingsPanel(this);
+        connect(m_penPanel, &PenSettingsPanel::settingsChanged, this, [this](const PenSettings& s) {
+            applyPenSettings(s);
+            m_penSettings.save();
+        });
+    }
+    m_penPanel->setSettings(m_penSettings, m_color);
+    m_penPanel->popupAt(global);
+}
+
 ABDelegate* MainWindow::makeABDelegate(QObject* parent)
 {
     auto* d = new ABDelegate(RoleId, parent);
     d->state = [this](const QString& id) {
-        if (id == QStringLiteral("@timeline")) return m_soloId.isEmpty() ? int(ABDelegate::IsA) : 0;
+        if (id.isEmpty()) return 0;  // sessions/folders: no A/B buttons
         const Loc loc = locate(m_current);
         const bool isA = loc && loc.source->id == id;
         const bool isB = m_compareMode != CompareMode::Off && id == m_compareId;
@@ -4679,10 +7997,7 @@ ABDelegate* MainWindow::makeABDelegate(QObject* parent)
         return s;
     };
     d->clicked = [this](const QString& id, bool b) {
-        if (id == QStringLiteral("@timeline")) {
-            if (!b) setSolo(QString());
-            return;
-        }
+        if (id.isEmpty()) return;
         if (b) chooseB(id); else chooseA(id);
     };
     return d;
@@ -4711,24 +8026,41 @@ void MainWindow::refreshProjectTree()
     }
     for (const Source& s : m_project.sources) {
         auto* it = new QTreeWidgetItem(folders.value(s.folder, sources), { s.displayName() });
-        it->setIcon(0, Icons::icon(s.media.isSequence() ? "images" : "video"));
+        const char* iconName = s.media.isModel3D() ? "box" : (s.media.isSequence() ? "images" : "video");
+        it->setIcon(0, Icons::icon(iconName));
         it->setData(0, RoleId, s.id);
         it->setData(0, RoleKind, "source");
         it->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable | Qt::ItemIsDragEnabled);
-        const bool online = m_media.server(s.id) != nullptr;
+        const bool online = s.media.isModel3D() ? QFileInfo::exists(s.media.path) : (m_media.server(s.id) != nullptr);
         it->setToolTip(0, QDir::toNativeSeparators(s.media.firstFile()) + (online ? QString() : L("\n(offline)", "\n(오프라인)")));
         if (!online) it->setForeground(0, Pal::textFaint);
-        if (s.id == aId) it->setFont(0, bold);
+        const bool isActive = s.media.isModel3D()
+            ? (isViewport3dActive() && s.id == m_activeModel3dId)
+            : (!isViewport3dActive() && s.id == aId);
+        if (isActive) it->setFont(0, bold);
     }
-    auto* timelines = new QTreeWidgetItem(m_tree, { QStringLiteral("TIMELINES") });
+    QTreeWidgetItem* sourcesRoot = sources;
+    auto* timelines = new QTreeWidgetItem(m_tree, { QStringLiteral("SESSIONS") });
     timelines->setIcon(0, Icons::icon("folder"));
     timelines->setFlags(Qt::ItemIsEnabled);
-    auto* tl = new QTreeWidgetItem(timelines, { m_project.timeline.name });
-    tl->setIcon(0, Icons::icon("film"));
-    tl->setData(0, RoleKind, "timeline");
-    tl->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
-    tl->setData(0, RoleId, QStringLiteral("@timeline"));
-    if (m_soloId.isEmpty()) tl->setFont(0, bold);
+    if (m_project.hasSessions()) {
+        for (int i = 0; i < m_project.sessionCount(); ++i) {
+            const Session& s = m_project.sessions[i];
+            auto* tl = new QTreeWidgetItem(timelines, { s.name });
+            tl->setIcon(0, Icons::icon("film"));
+            tl->setData(0, RoleKind, "session");
+            tl->setData(0, RoleSessionIndex, i);  // session index
+            tl->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
+            if (i == m_project.currentSession) tl->setFont(0, bold);
+        }
+    } else {
+        // Legacy: single timeline shown as one session
+        auto* tl = new QTreeWidgetItem(timelines, { m_project.timeline.name });
+        tl->setIcon(0, Icons::icon("film"));
+        tl->setData(0, RoleKind, "timeline");
+        tl->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
+        if (m_soloId.isEmpty()) tl->setFont(0, bold);
+    }
     m_tree->expandAll();
 }
 
@@ -4773,6 +8105,14 @@ void MainWindow::refreshProperties()
     form->setContentsMargins(12, 12, 12, 12);
     form->setHorizontalSpacing(14);
     form->setVerticalSpacing(8);
+    // QFormLayout has no useful sizeHint until the new rows have been laid out once. The scroll
+    // area would otherwise squeeze the rows into the viewport instead of scrolling them.
+    auto settleHeight = [this] {
+        if (!m_props || !m_props->layout()) return;
+        m_props->layout()->activate();
+        m_props->setMinimumHeight(m_props->sizeHint().height());
+    };
+    QTimer::singleShot(0, m_props, settleHeight);
     auto row = [&](const QString& k, const QString& v) {
         auto* key = new QLabel(k);
         key->setObjectName("FormKey");
@@ -4784,6 +8124,7 @@ void MainWindow::refreshProperties()
     const Loc loc = locate(m_current);
     if (!loc) {
         row(L("Timeline", "타임라인"), m_project.timeline.name);
+        QTimer::singleShot(0, m_props, settleHeight);
         return;
     }
     const MediaInfo& i = loc.server->info();
@@ -4813,11 +8154,34 @@ void MainWindow::refreshProperties()
     fps->setDecimals(3);
     fps->setValue(viewFps());
     fps->setKeyboardTracking(false);
+    fps->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    fps->setFixedSize(104, Ui::controlMd);
     connect(fps, &QDoubleSpinBox::valueChanged, this, [this](double v) { setViewFps(v); });
     auto* key = new QLabel(m_soloId.isEmpty() ? L("Timeline FPS", "타임라인 FPS") : L("Playback FPS", "재생 FPS"));
     key->setObjectName("FormKey");
     form->addRow(key, fps);
     row(L("Cache", "캐시"), L("Up to %1 · GPU Y'CbCr frames", "최대 %1 · GPU Y'CbCr 프레임").arg(formatBytes(m_media.cacheBudget())));
+    QTimer::singleShot(0, m_props, settleHeight);
+
+}
+
+void MainWindow::refreshAllPanels()
+{
+    // The whole project was just replaced (new project / open). Every dock that was already
+    // visible must be rebuilt from the new project, otherwise it keeps the previous project's
+    // rows (notably the Layers list). The per-dock refresh helpers are no-ops while their dock
+    // is hidden, and each dock also refreshes itself the next time it is shown, so this is safe
+    // to call unconditionally.
+    invalidateLayerThumbs();
+    refreshLayerPanel();
+    refreshAnimPanel();
+    refreshProperties();
+    refreshNotes();
+    syncNoteEditor();
+    refreshMotionGraph();
+    refreshMarks();
+    refreshCompareBar();
+    if (m_editor) refreshTimelineEditor(true);
 }
 
 void MainWindow::setDirty(bool dirty)
@@ -4836,11 +8200,20 @@ void MainWindow::updateTitle()
 
 void MainWindow::updateReadout()
 {
+    if (isViewport3dActive()) {
+        const int64_t total = std::max<int64_t>(1, m_total3dFrames);
+        m_readout->setText(QStringLiteral("%1   %2 / %3")
+                               .arg(timecode(m_current3dFrame, viewFps()))
+                               .arg(m_current3dFrame)
+                               .arg(total));
+        return;
+    }
     if (m_seq.total <= 0) {
         m_readout->clear();
         return;
     }
-    m_readout->setText(QStringLiteral("%1   %2").arg(timecode(m_current, viewFps())).arg(m_current, 5));
+    m_readout->setText(m_current < 0 ? QString()
+                                     : QStringLiteral("%1   %2 / %3").arg(timecode(m_current, viewFps())).arg(m_current).arg(std::max<int64_t>(0, m_seq.total)));
     updateHud();
 }
 
@@ -4853,7 +8226,7 @@ void MainWindow::changeCacheBudget()
     dlg.setMinimumWidth(460);
     auto* v = new QVBoxLayout(&dlg);
     v->setContentsMargins(20, 18, 20, 16);
-    v->setSpacing(8);
+    v->setSpacing(4);
     auto* info = new QLabel(L("Decoded frames are kept in RAM for real-time playback.\nThis device: %1 · in use now: %2 (frames %3)",
                               "실시간 재생을 위해 디코딩한 프레임을 RAM에 보관합니다.\n이 기기: %1 · 현재 사용: %2 (프레임 %3)")
                                 .arg(formatBytes(ram), formatBytes(std::max<qint64>(0, Platform::processMemory())), formatBytes(m_media.cacheUsed())));
@@ -4998,7 +8371,7 @@ void MainWindow::changeEvent(QEvent* e)
 {
     QMainWindow::changeEvent(e);
     if (e->type() == QEvent::WindowStateChange && m_fullscreenBtn)
-        m_fullscreenBtn->setChecked(isFullScreen());
+        m_fullscreenBtn->setChecked(m_borderlessFullscreen || isFullScreen());
     if (e->type() != QEvent::WindowStateChange || Platform::isAndroid()) return;
     if (isMinimized()) {
         m_backgroundTimer.start();
@@ -5011,7 +8384,41 @@ void MainWindow::changeEvent(QEvent* e)
 void MainWindow::resizeEvent(QResizeEvent* e)
 {
     QMainWindow::resizeEvent(e);
+    // While the fullscreen transition is still settling the window size, keep pushing back the
+    // one-shot repaint so the viewer is drawn once, at the final geometry.
+    if (m_viewChangingState) m_viewSettleTimer.start();
     updateResponsiveLayout();
+}
+
+void MainWindow::fitTransportBar()
+{
+    if (!m_bottomBar || m_transportCollapse.isEmpty()) return;
+    auto* h = static_cast<QBoxLayout*>(m_bottomBar->layout());
+    // Width the bar needs at its widgets' natural sizes with `shown` of the optional ones.
+    auto need = [&](const QSet<QWidget*>& shown) {
+        const QMargins m = h->contentsMargins();
+        int total = m.left() + m.right(), items = 0;
+        for (int i = 0; i < h->count(); ++i) {
+            QLayoutItem* it = h->itemAt(i);
+            if (QWidget* w = it->widget()) {
+                if (m_transportCollapse.contains(w) ? !shown.contains(w) : w->isHidden()) continue;
+                total += std::min(std::max(w->sizeHint().width(), w->minimumWidth()), w->maximumWidth());
+            } else if (QSpacerItem* s = it->spacerItem()) {
+                total += s->sizeHint().width();
+            }
+            ++items;
+        }
+        return total + std::max(0, items - 1) * h->spacing();
+    };
+    // The bar itself never holds the window wide: it sheds optional controls instead.
+    m_bottomBar->setMinimumWidth(need({}));
+    QSet<QWidget*> shown(m_transportCollapse.begin(), m_transportCollapse.end());
+    for (QWidget* w : m_transportCollapse) {
+        if (need(shown) <= m_bottomBar->width()) break;
+        shown.remove(w);
+    }
+    for (QWidget* w : m_transportCollapse)
+        if (w->isHidden() == shown.contains(w)) w->setVisible(shown.contains(w));
 }
 
 void MainWindow::updateResponsiveLayout()
@@ -5021,11 +8428,7 @@ void MainWindow::updateResponsiveLayout()
     // and in portrait the panels go under the viewer instead of beside it.
     const bool compact = width() < 900;
     const bool portrait = Platform::isAndroid() && height() > width();
-    // Touch buttons are larger, so the transport bar sheds its extras earlier on Android.
-    const int extra = Platform::isAndroid() ? 380 : 0;
-    if (m_readout) m_readout->setVisible(width() >= 760 + extra);
-    if (m_volumeSlider) m_volumeSlider->setVisible(width() >= 640 + extra);
-    if (m_zoomBtn) m_zoomBtn->setVisible(width() >= 560 + extra);
+    fitTransportBar();
     if (m_mainSplit && m_rightPane) {
         const Qt::Orientation want = portrait ? Qt::Vertical : Qt::Horizontal;
         if (m_mainSplit->orientation() != want) {
@@ -5062,5 +8465,6 @@ void MainWindow::closeEvent(QCloseEvent* e)
     saveLayout();
     e->accept();
 }
+
 
 

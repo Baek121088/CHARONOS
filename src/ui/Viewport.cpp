@@ -1,4 +1,6 @@
 #include "Viewport.h"
+#include "GridOverlay.h"
+#include "PlaybackResolution.h"
 
 #include "Palette.h"
 #include "Icons.h"
@@ -10,9 +12,15 @@
 #include <QAbstractItemDelegate>
 #include <QCheckBox>
 #include <QColorDialog>
+#include <QDialogButtonBox>
+#include <QAbstractButton>
 #include <QDoubleSpinBox>
 #include <QFontComboBox>
 #include <QGridLayout>
+#include <QHBoxLayout>
+#include <QPainterPath>
+#include <QSettings>
+#include <QVBoxLayout>
 #include <QLabel>
 #include <QPushButton>
 #include <QSpinBox>
@@ -52,6 +60,12 @@
 #endif
 #ifndef GL_RG
 #define GL_RG 0x8227
+#endif
+#ifndef GL_R8
+#define GL_R8 0x8229
+#endif
+#ifndef GL_RG8
+#define GL_RG8 0x822B
 #endif
 #ifndef GL_RGBA8
 #define GL_RGBA8 0x8058
@@ -123,6 +137,41 @@ void main() {
 }
 )";
 
+// Layer styles (fx stage 4): one pass per style, behind its picture. aUv carries canvas pixels;
+// same maths as adjust::styleCoverage (model/Adjust.h): keep both in step.
+const char* kStyleFragmentShader = R"(
+uniform int uKind;
+uniform vec4 uP;
+uniform vec2 uOffset;
+uniform vec4 uBox;    // centre x, y, half width, half height (canvas pixels)
+uniform vec4 uColor;  // rgb, a = amount * the picture's opacity
+varying vec2 vUv;
+float boxDistance(vec2 p) {
+    vec2 q = abs(p - uBox.xy) - uBox.zw;
+    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0);
+}
+float falloff(float d, float edge, float width) {
+    float t = clamp((d - edge) / width, 0.0, 1.0);
+    return 1.0 - t * t * (3.0 - 2.0 * t);
+}
+void main() {
+    float d = boxDistance(vUv);
+    float knock = d >= 0.0 ? 1.0 : 0.0;
+    float cov = 0.0;
+    if (uKind == 12) {
+        cov = clamp(uP.x - d + 0.5, 0.0, 1.0);
+    } else if (uKind == 13) {
+        float e = uP.x * uP.y;
+        cov = uP.x > 0.0 ? falloff(d, e, max(uP.x - e, 1.0)) : 0.0;
+    } else if (uKind == 11) {
+        float e = uP.z * uP.w;
+        float b = max(uP.z - e, 1.0);
+        cov = falloff(boxDistance(vUv - uOffset), e - b * 0.5, b);
+    }
+    gl_FragColor = vec4(uColor.rgb, uColor.a * cov * knock);
+}
+)";
+
 // Video arrives as three 8-bit planes (Y', Cb, Cr) and is converted here with the frame's own
 // matrix and range, so the cache holds 1.5 bytes per pixel for 4:2:0 instead of 4.
 // uTint colours onion-skin frames (rgb = colour, a = strength) the way 2D animation tools do.
@@ -157,6 +206,10 @@ uniform mat4 uRefYuv;
 uniform sampler2D uDst;
 uniform int uBlend;
 uniform vec2 uViewport;
+uniform int uAdjCount;
+uniform int uAdjKind[16];
+uniform vec4 uAdjP[16];
+uniform float uAdjAmt[16];
 varying vec2 vUv;
 
 vec3 fetchMain(vec2 uv) {
@@ -191,8 +244,47 @@ float areaDiff() {
             diffAt(vUv + vec2(0.0, uTexel.y)) + diffAt(vUv - vec2(0.0, uTexel.y))) / 5.0;
 }
 float lumaAt(vec2 d) { return lumaOf(fetchMain(vUv + d * uTexel)); }
+// Clip adjustments (fx), top to bottom; same maths as adjust::applyStep (model/Adjust.h).
+vec3 applyAdjust(vec3 c) {
+    for (int i = 0; i < 16; ++i) {
+        if (i >= uAdjCount) break;
+        vec4 p = uAdjP[i];
+        vec3 o = c;
+        if (uAdjKind[i] == 1) {
+            o = c * exp2(p.x);
+        } else if (uAdjKind[i] == 2) {
+            float k = clamp(p.y, -1.0, 1.0);
+            float f = k >= 0.0 ? 1.0 / (1.0 - 0.95 * k) : 1.0 + k;
+            o = (c - 0.5) * f + 0.5 + p.x;
+        } else if (uAdjKind[i] == 3) {
+            float y = dot(c, vec3(0.2126, 0.7152, 0.0722));
+            o = y + (c - y) * (1.0 + p.x);
+        } else if (uAdjKind[i] == 5) {
+            o = p.z + clamp((c - p.x) / max(p.y - p.x, 0.001), 0.0, 1.0) * (p.w - p.z);
+        } else if (uAdjKind[i] == 6) {
+            o = pow(max(c, vec3(0.0)), vec3(1.0 / max(p.x, 0.01)));
+        } else if (uAdjKind[i] == 7) {
+            float a = radians(p.x);
+            float cs = cos(a);
+            float t = (1.0 - cs) / 3.0;
+            float q = sqrt(1.0 / 3.0) * sin(a);
+            o = vec3((cs + t) * c.r + (t - q) * c.g + (t + q) * c.b,
+                     (t + q) * c.r + (cs + t) * c.g + (t - q) * c.b,
+                     (t - q) * c.r + (t + q) * c.g + (cs + t) * c.b);
+        } else if (uAdjKind[i] == 8) {
+            o = c * (1.0 + p.xyz);
+        } else if (uAdjKind[i] == 9) {
+            o = 1.0 - c;
+        } else if (uAdjKind[i] == 10) {
+            o = vec3(dot(c, vec3(0.2126, 0.7152, 0.0722)));
+        }
+        c = clamp(mix(c, o, uAdjAmt[i]), 0.0, 1.0);
+    }
+    return c;
+}
 void main() {
     vec3 c = fetchMain(vUv);
+    if (uAdjCount > 0) c = applyAdjust(c);
     if (uFilter != 0) {
         float Y = lumaOf(c);
         vec3 back = mix(uPaper, c, uShowOriginal);
@@ -257,6 +349,55 @@ double dist(const QPointF& a, const QPointF& b) { return std::hypot(a.x() - b.x(
 constexpr double kHandle = 7.0;         // screen px
 constexpr double kRotateOffset = 26.0;  // screen px above the box
 
+// Item #41 (10): "+" cursor for adding a compare window (white with a dark outline).
+const QCursor& plusCursor()
+{
+    static const QCursor cursor = [] {
+        const qreal dpr = qApp ? qApp->devicePixelRatio() : 1.0;
+        QPixmap pm(QSize(24, 24) * dpr);
+        pm.setDevicePixelRatio(dpr);
+        pm.fill(Qt::transparent);
+        QPainter p(&pm);
+        p.setRenderHint(QPainter::Antialiasing);
+        QPainterPath plus;
+        plus.addRect(QRectF(10.5, 3, 3, 18));
+        plus.addRect(QRectF(3, 10.5, 18, 3));
+        plus = plus.simplified();
+        p.setPen(QPen(QColor(0, 0, 0, 200), 2.0));
+        p.setBrush(Qt::white);
+        p.drawPath(plus);
+        p.end();
+        return QCursor(pm, 12, 12);
+    }();
+    return cursor;
+}
+
+// Item #41 (5): handle i of a selection outline (corners 0..3 = TL, TR, BR, BL; edge midpoints
+// 4..7 = top, right, bottom, left) and the handle opposite to it.
+QPointF handlePoint(const QPolygonF& box, int i)
+{
+    if (box.size() != 4 || i < 0 || i > 7) return {};
+    return i < 4 ? box[i] : (box[i - 4] + box[(i - 3) % 4]) / 2;
+}
+int oppositeHandle(int i) { return i < 0 || i > 7 ? -1 : i < 4 ? (i + 2) % 4 : (i - 2) % 4 + 4; }
+
+// Item #41 (2): colour dialog with large, easy OK / Cancel buttons. It is parented to the top-level
+// window: as a child of a floating inspector it inherited "#TextOptions QPushButton { padding: 0 }"
+// and its buttons shrank to the size of their text.
+QColor pickColor(QWidget* owner, const QColor& initial, const QString& title)
+{
+    QColorDialog dlg(initial, owner ? owner->window() : nullptr);
+    dlg.setObjectName("ColorPicker");
+    dlg.setWindowTitle(title);
+    dlg.setOption(QColorDialog::DontUseNativeDialog);
+    if (auto* box = dlg.findChild<QDialogButtonBox*>())
+        for (QAbstractButton* b : box->buttons()) {
+            b->setMinimumSize(112, 38);
+            b->setCursor(Qt::PointingHandCursor);
+        }
+    return dlg.exec() == QDialog::Accepted ? dlg.selectedColor() : QColor();
+}
+
 } // namespace
 
 Viewport::Viewport(QWidget* parent)
@@ -288,6 +429,7 @@ Viewport::~Viewport()
     release(m_b);
     release(m_aRef);
     release(m_bRef);
+    for (Tex& t : m_extra) release(t);
     for (Tex& t : m_ghostTex) release(t);
     for (QVector<LayerTex>* list : { &m_below, &m_above })
         for (LayerTex& l : *list) {
@@ -296,6 +438,7 @@ Viewport::~Viewport()
         }
     if (m_dstTex) glDeleteTextures(1, &m_dstTex);
     delete m_stackFbo;
+    delete m_resFbo;
     m_vbo.destroy();
     doneCurrent();
 }
@@ -330,6 +473,20 @@ void Viewport::setPrimaryPlacement(QSize size, QRectF rect, float opacity, Blend
     m_aOpacity = opacity;
     m_aBlend = blend;
     positionTextEditor();
+    update();
+}
+
+void Viewport::setPrimaryAdjust(const AdjustStack& adjust)
+{
+    if (adjust == m_aAdjust) return;
+    m_aAdjust = adjust;
+    update();
+}
+
+void Viewport::setCompareAdjust(const AdjustStack& adjust)
+{
+    if (adjust == m_bAdjust) return;
+    m_bAdjust = adjust;
     update();
 }
 
@@ -372,6 +529,7 @@ void Viewport::setLayers(QVector<Layer> below, QVector<Layer> above)
             texs[i].rect = layers[i].rect;
             texs[i].opacity = layers[i].opacity;
             texs[i].blend = layers[i].blend;
+            texs[i].adjust = layers[i].adjust;
         }
     };
     assign(m_below, below);
@@ -399,13 +557,23 @@ void Viewport::clearFrame()
     m_a.dirty = false;
     m_b.frame.reset();
     m_b.dirty = false;
+    for (Tex& t : m_extra) {
+        t.frame.reset();
+        t.dirty = false;
+    }
     m_aRef.frame.reset();
     m_bRef.frame.reset();
+    // Release the per-layer GL textures before dropping the rows. Tex holds raw texture ids and
+    // has no destructor, so clearing the vectors without release() would lose the ids without
+    // glDeleteTextures and leak GPU memory on every project switch — a delayed out-of-memory /
+    // context loss on Android after several projects.
+    if (m_glReady) makeCurrent();
     for (QVector<LayerTex>* list : { &m_below, &m_above })
         for (LayerTex& l : *list) {
-            l.tex.frame.reset();
-            l.ref.frame.reset();
+            release(l.tex);
+            release(l.ref);
         }
+    if (m_glReady) doneCurrent();
     m_below.clear();
     m_above.clear();
     for (Tex& t : m_ghostTex) {
@@ -429,6 +597,19 @@ void Viewport::setCompareMode(CompareMode mode)
     fitToView();
 }
 
+void Viewport::setCompareExtra(int slot, FrameCache::Ptr image, QSize size, const QString& label)
+{
+    if (slot < 2 || slot > 3) return;
+    Tex& t = m_extra[slot - 2];
+    m_extraSize[slot - 2] = size;
+    m_extraLabel[slot - 2] = label;
+    if (image != t.frame) {
+        t.frame = std::move(image);
+        t.dirty = true;
+    }
+    update();
+}
+
 void Viewport::setCompareFrame(FrameCache::Ptr image, QSize size)
 {
     m_bSize = size;
@@ -447,8 +628,13 @@ void Viewport::setCompareLabels(const QString& a, const QString& b)
 
 void Viewport::setAnnotations(QVector<Item> items)
 {
-    if (m_drag == Drag::Move || m_drag == Drag::Scale || m_drag == Drag::Rotate) return;  // don't fight an active drag
+    if (m_drag == Drag::Move || m_drag == Drag::Scale || m_drag == Drag::Rotate || m_drag == Drag::Radius) return;  // don't fight an active drag
     m_layers[0] = std::move(items);
+    if (isEditingShape() && m_side == 0) {
+        // Keep showing the shape editor's live state; close the editor when its shape is gone.
+        if (Item* i = findItem(m_shapeEditId)) i->annotation = m_shapeAnn;
+        else finishShapeEdit(false);
+    }
     QSet<QString> present;
     for (const Item& i : this->items()) present.insert(i.annotation.id);
     const int before = m_sel.size();
@@ -459,7 +645,7 @@ void Viewport::setAnnotations(QVector<Item> items)
 
 void Viewport::setCompareAnnotations(QVector<Item> items)
 {
-    if (m_drag == Drag::Move || m_drag == Drag::Scale || m_drag == Drag::Rotate) return;
+    if (m_drag == Drag::Move || m_drag == Drag::Scale || m_drag == Drag::Rotate || m_drag == Drag::Radius) return;
     m_layers[1] = std::move(items);
     if (m_side == 1) {
         QSet<QString> present;
@@ -555,6 +741,7 @@ void Viewport::setSelection(const QStringList& ids)
 void Viewport::setTool(Tool tool)
 {
     if (isEditingText()) commitTextEdit();
+    finishShapeEdit(true);
     m_tool = tool;
     m_draft.reset();
     if (tool != Tool::Select && tool != Tool::Text) clearSelection();
@@ -574,6 +761,9 @@ void Viewport::setVideoOpacity(double v) { m_videoOpacity = v; update(); }
 void Viewport::setColorChannel(ColorChannel channel) { m_colorChannel = channel; update(); }
 void Viewport::setShowAnnotations(bool on) { m_showAnnotations = on; update(); }
 void Viewport::setShowGrid(bool on) { m_showGrid = on; update(); }
+void Viewport::setAnalysisGrid(GridOverlay* grid) { m_analysisGrid = grid; update(); }
+void Viewport::setPlaybackResolution(int height) { m_playbackResolution = std::max(0, height); update(); }
+
 void Viewport::setPlaceholder(const QString& text) { m_placeholder = text; update(); }
 
 void Viewport::fitToView()
@@ -599,20 +789,43 @@ void Viewport::setZoom(double displayScaleTarget)
 QSizeF Viewport::virtualSize() const
 {
     const QSizeF a(m_media);
-    switch (m_compare) {
-    case CompareMode::SideBySide: return { a.width() * 2, a.height() };
-    case CompareMode::TopBottom: return { a.width(), a.height() * 2 };
-    default: return a;
+    if (m_compare == CompareMode::Grid) return { a.width() * 2, a.height() * 2 };  // 2 x 2 cells of A's size
+    if (m_compare == CompareMode::SideBySide) {
+        // Scale B to A's height so both fill their halves without gaps
+        if (m_bSize.isValid() && m_bSize.height() > 0)
+            return { a.width() + m_bSize.width() * (a.height() / m_bSize.height()), a.height() };
+        return { a.width() * 2, a.height() };
     }
+    if (m_compare == CompareMode::TopBottom) {
+        if (m_bSize.isValid() && m_bSize.width() > 0)
+            return { a.width(), a.height() + m_bSize.height() * (a.width() / m_bSize.width()) };
+        return { a.width(), a.height() * 2 };
+    }
+    return a;
 }
 
 QRectF Viewport::compareRect() const
 {
     const QSizeF a(m_media);
-    QRectF box(QPointF(0, 0), a);
-    if (m_compare == CompareMode::SideBySide) box.translate(a.width(), 0);
-    if (m_compare == CompareMode::TopBottom) box.translate(0, a.height());
-    return fitInto(QSizeF(m_bSize.isValid() ? m_bSize : m_media), box);
+    if (m_compare == CompareMode::Grid)
+        return fitInto(QSizeF(m_bSize.isValid() ? m_bSize : m_media), QRectF(QPointF(a.width(), 0), a));
+    if (m_compare == CompareMode::SideBySide) {
+        if (m_bSize.isValid() && m_bSize.height() > 0) {
+            const double s = a.height() / m_bSize.height();
+            const QSizeF bScaled = m_bSize * s;
+            return QRectF(a.width(), 0, bScaled.width(), bScaled.height());
+        }
+        return QRectF(a.width(), 0, a.width(), a.height());
+    }
+    if (m_compare == CompareMode::TopBottom) {
+        if (m_bSize.isValid() && m_bSize.width() > 0) {
+            const double s = a.width() / m_bSize.width();
+            const QSizeF bScaled = m_bSize * s;
+            return QRectF(0, a.height(), bScaled.width(), bScaled.height());
+        }
+        return QRectF(0, a.height(), a.width(), a.height());
+    }
+    return fitInto(QSizeF(m_bSize.isValid() ? m_bSize : m_media), QRectF(QPointF(0, 0), a));
 }
 
 double Viewport::fitScale() const
@@ -686,7 +899,9 @@ QRectF Viewport::layerClip(int side) const
 QRectF Viewport::annotationClip(int side) const
 {
     QRectF area = mediaToWidget().inverted().mapRect(QRectF(rect()));
-    if (m_compare == CompareMode::Wipe || m_compare == CompareMode::SideBySide) {
+    if (m_compare == CompareMode::Grid) {
+        if (side == 1) area = area.intersected(QRectF(QPointF(m_media.width(), 0), QSizeF(m_media)));
+    } else if (m_compare == CompareMode::Wipe || m_compare == CompareMode::SideBySide) {
         const double split = m_compare == CompareMode::Wipe ? m_media.width() * m_wipe : m_media.width();
         if (side == 0) area.setRight(split); else area.setLeft(split);
     } else if (m_compare == CompareMode::TopBottom) {
@@ -708,6 +923,7 @@ void Viewport::setActiveSide(int side)
     side = sideEditable(1) ? side : 0;
     if (side == m_side) return;
     if (isEditingText()) finishTextEdit(true);
+    finishShapeEdit(true);
     m_draft.reset();
     m_sel.clear();
     emit selectionChanged(0);
@@ -721,6 +937,7 @@ bool Viewport::pickSide(const QPointF& pos)
     const int side = sideAt(pos);
     if (side == m_side) return false;
     if (isEditingText()) finishTextEdit(true);
+    finishShapeEdit(true);
     m_draft.reset();
     m_sel.clear();
     emit selectionChanged(0);
@@ -735,23 +952,63 @@ bool Viewport::pickSide(const QPointF& pos)
 void Viewport::initializeGL()
 {
     initializeOpenGLFunctions();
-    m_program.addShaderFromSourceCode(QOpenGLShader::Vertex, kVertexShader);
+    m_program.removeAllShaders();
+    const bool vsOk = m_program.addShaderFromSourceCode(QOpenGLShader::Vertex, kVertexShader);
     // OpenGL ES (Android) needs a default float precision in fragment shaders.
-    m_program.addShaderFromSourceCode(QOpenGLShader::Fragment, context()->isOpenGLES()
+    const bool fsOk = m_program.addShaderFromSourceCode(QOpenGLShader::Fragment, context()->isOpenGLES()
                                                                    ? QByteArray("precision highp float;\nprecision highp int;\n") + kFragmentShader
                                                                    : QByteArray(kFragmentShader));
     m_program.bindAttributeLocation("aPos", 0);
     m_program.bindAttributeLocation("aUv", 1);
-    if (!m_program.link()) qWarning().noquote() << "Viewer shader:" << m_program.log();
-    m_vbo.create();
+    m_shaderReady = vsOk && fsOk && m_program.link();
+    if (!m_shaderReady) qWarning().noquote() << "Viewer shader failed (falling back to QPainter):" << m_program.log();
+    m_styleProgram.removeAllShaders();
+    m_styleReady = m_styleProgram.addShaderFromSourceCode(QOpenGLShader::Vertex, kVertexShader)
+                   && m_styleProgram.addShaderFromSourceCode(QOpenGLShader::Fragment, context()->isOpenGLES()
+                                                                 ? QByteArray("precision highp float;\nprecision highp int;\n") + kStyleFragmentShader
+                                                                 : QByteArray(kStyleFragmentShader));
+    m_styleProgram.bindAttributeLocation("aPos", 0);
+    m_styleProgram.bindAttributeLocation("aUv", 1);
+    m_styleReady = m_styleReady && m_styleProgram.link();
+    if (!m_styleReady) qWarning().noquote() << "Viewer style shader failed:" << m_styleProgram.log();
+    if (!m_vbo.isCreated()) m_vbo.create();
     // Single-channel planes: GL_LUMINANCE works on every compatibility / ES context we can get;
-    // a core profile only has GL_RED.
+    // a core profile only has GL_RED / GL_RG (with sized GL_R8 / GL_RG8 internal formats).
     const QSurfaceFormat fmt = context()->format();
     const bool core = !context()->isOpenGLES() && fmt.profile() == QSurfaceFormat::CoreProfile;
     m_planeFormat = core ? GL_RED : GL_LUMINANCE;
+    m_planeInternalFormat = core ? GL_R8 : GL_LUMINANCE;
     m_pairFormat = core ? GL_RG : GL_LUMINANCE_ALPHA;
+    m_pairInternalFormat = core ? GL_RG8 : GL_LUMINANCE_ALPHA;
+    // A lost context (Android background/resume) invalidates every texture and FBO id. Zero the
+    // ids so the next upload() regenerates them instead of binding stale ids; the frames
+    // themselves are kept and re-uploaded on the next paint.
+    auto resetTex = [](Tex& t) {
+        t.id[0] = t.id[1] = t.id[2] = 0;
+        t.size[0] = t.size[1] = t.size[2] = QSize();
+        t.layout = -1;
+        t.dirty = bool(t.frame);
+    };
+    resetTex(m_a); resetTex(m_b); resetTex(m_aRef); resetTex(m_bRef);
+    for (Tex& t : m_extra) resetTex(t);
+    for (Tex& t : m_ghostTex) resetTex(t);
+    for (QVector<LayerTex>* list : { &m_below, &m_above })
+        for (LayerTex& l : *list) { resetTex(l.tex); resetTex(l.ref); }
+    m_dstTex = 0;
+    m_dstSize = QSize();
+    delete m_stackFbo;
+    m_stackFbo = nullptr;
+    delete m_resFbo;
+    m_resFbo = nullptr;
     m_glReady = true;
-    qInfo().noquote() << QStringLiteral("Viewer: OpenGL %1.%2, GPU Y'CbCr -> RGB").arg(fmt.majorVersion()).arg(fmt.minorVersion());
+    const char* vendor = reinterpret_cast<const char*>(glGetString(GL_VENDOR));
+    const char* renderer = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
+    qInfo().noquote() << QStringLiteral("Viewer: OpenGL %1.%2 (%3 / %4), %5")
+                             .arg(fmt.majorVersion())
+                             .arg(fmt.minorVersion())
+                             .arg(vendor ? QString::fromUtf8(vendor) : QStringLiteral("unknown"))
+                             .arg(renderer ? QString::fromUtf8(renderer) : QStringLiteral("unknown"))
+                             .arg(m_shaderReady ? QStringLiteral("GPU Y'CbCr -> RGB") : QStringLiteral("QPainter fallback"));
 }
 
 void Viewport::resizeGL(int, int)
@@ -771,6 +1028,7 @@ void Viewport::upload(Tex& t)
     const int layout = rgba ? 0 : nv12 ? 2 : 1;
     for (int i = 0; i < f.planeCount(); ++i) {
         const GLenum fmt = rgba ? GL_RGBA : (nv12 && i == 1) ? m_pairFormat : m_planeFormat;
+        const GLenum internalFmt = rgba ? GL_RGBA : (nv12 && i == 1) ? m_pairInternalFormat : m_planeInternalFormat;
         const QSize size(f.planeWidth(i), f.planeHeight(i));
         const uint8_t* data = f.planeData(i);
         if (!data || size.isEmpty()) continue;
@@ -780,7 +1038,9 @@ void Viewport::upload(Tex& t)
         if (t.size[i] != size || t.layout != layout) {
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-            glTexImage2D(GL_TEXTURE_2D, 0, GLint(fmt), size.width(), size.height(), 0, fmt, GL_UNSIGNED_BYTE, data);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexImage2D(GL_TEXTURE_2D, 0, GLint(internalFmt), size.width(), size.height(), 0, fmt, GL_UNSIGNED_BYTE, data);
             t.size[i] = size;
         } else {
             glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, size.width(), size.height(), fmt, GL_UNSIGNED_BYTE, data);
@@ -799,18 +1059,111 @@ void Viewport::release(Tex& t)
     t.dirty = bool(t.frame);
 }
 
-void Viewport::drawTexture(Tex& t, const QRectF& mediaRect, float opacity, const QRectF* clip, const QColor& tint, float tintStrength,
-                           Tex* ref, BlendMode blend, bool filtered)
+void Viewport::renderScaled(Tex& t)
 {
+    // Downsample the decoded picture into a small RGBA framebuffer. This genuinely reduces the
+    // rendered resolution (and the number of source samples), while MediaInfo, clip geometry and
+    // annotations stay at native coordinates. Only heights below the source are offered by the UI.
+    if (!m_shaderReady) return;
+    const VideoFrame& f = *t.frame;
+    const int srcH = f.height(), srcW = f.width();
+    if (m_playbackResolution < 2 || srcH <= m_playbackResolution || srcW < 2) return;
+    const QSize src(srcW, srcH);
+    const QSize size = PlaybackResolution::outputSize(src, m_playbackResolution);
+    if (size == src || size.isEmpty()) return;
+    if (!m_resFbo || m_resFbo->size() != size) {
+        delete m_resFbo;
+        m_resFbo = new QOpenGLFramebufferObject(size, QOpenGLFramebufferObject::NoAttachment, GL_TEXTURE_2D, GL_RGBA8);
+        if (!m_resFbo->isValid()) {
+            delete m_resFbo;
+            m_resFbo = nullptr;
+            return;
+        }
+    }
+
+    GLint prevFbo = 0, prevVp[4] = { 0, 0, 0, 0 };
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFbo);
+    glGetIntegerv(GL_VIEWPORT, prevVp);
+    m_resFbo->bind();
+    glViewport(0, 0, size.width(), size.height());
+    glClearColor(0.f, 0.f, 0.f, 0.f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    const float verts[] = {
+        -1, 1, 0, 0,   -1, -1, 0, 1,   1, -1, 1, 1,
+        -1, 1, 0, 0,    1, -1, 1, 1,   1,  1, 1, 0,
+    };
+    m_program.bind();
+    m_vbo.bind();
+    m_vbo.allocate(verts, sizeof verts);
+    m_program.enableAttributeArray(0);
+    m_program.enableAttributeArray(1);
+    m_program.setAttributeBuffer(0, GL_FLOAT, 0, 2, 4 * sizeof(float));
+    m_program.setAttributeBuffer(1, GL_FLOAT, 2 * sizeof(float), 2, 4 * sizeof(float));
+    m_program.setUniformValue("uTex0", 0);
+    m_program.setUniformValue("uTex1", 1);
+    m_program.setUniformValue("uTex2", 2);
+    m_program.setUniformValue("uLayout", t.layout);
+    m_program.setUniformValue("uPairRG", m_pairFormat == GL_RG ? 1 : 0);
+    if (t.layout != 0) {
+        float m[16];
+        t.frame->yuvToRgbMatrix(m);
+        m_program.setUniformValue("uYuv", QMatrix4x4(m));
+    }
+    m_program.setUniformValue("uOpacity", 1.f);
+    m_program.setUniformValue("uChannel", 0);
+    m_program.setUniformValue("uTint", QVector4D(0, 0, 0, 0));
+    m_program.setUniformValue("uFilter", 0);
+    m_program.setUniformValue("uRefLayout", -1);
+    m_program.setUniformValue("uBlend", 0);
+    m_program.setUniformValue("uAdjCount", 0);
+    m_program.setUniformValue("uTexel", QVector2D(1.f / float(std::max(1, srcW)), 1.f / float(std::max(1, srcH))));
+    m_program.setUniformValue("uViewport", QVector2D(float(size.width()), float(size.height())));
+    const int planes = t.layout == 1 ? 3 : t.layout == 2 ? 2 : 1;
+    for (int i = planes - 1; i >= 0; --i) {
+        glActiveTexture(GL_TEXTURE0 + i);
+        glBindTexture(GL_TEXTURE_2D, t.id[i]);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    }
+    glDisable(GL_BLEND);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    m_program.disableAttributeArray(0);
+    m_program.disableAttributeArray(1);
+    m_vbo.release();
+    m_program.release();
+    glBindFramebuffer(GL_FRAMEBUFFER, GLuint(prevFbo));
+    glViewport(prevVp[0], prevVp[1], prevVp[2], prevVp[3]);
+}
+
+void Viewport::drawTexture(Tex& t, const QRectF& mediaRect, float opacity, const QRectF* clip, const QColor& tint, float tintStrength,
+                           Tex* ref, BlendMode blend, bool filtered, bool vFlip)
+{
+    if (!m_shaderReady) return;
     if (!t.frame || t.frame->isNull()) return;
     if (t.dirty) upload(t);
     if (!t.id[0]) return;
+    if (!vFlip && m_playbackResolution >= 2 && t.frame->height() > m_playbackResolution) {
+        renderScaled(t);
+        if (m_resFbo && m_resFbo->isValid()) {
+            Tex d;
+            d.id[0] = m_resFbo->texture();
+            d.size[0] = m_resFbo->size();
+            d.layout = 0;
+            d.dirty = false;
+            d.frame = t.frame;
+            drawTexture(d, mediaRect, opacity, clip, tint, tintStrength, ref, blend, filtered, true);
+            return;
+        }
+    }
     if (ref && ref->frame && !ref->frame->isNull() && ref->dirty) upload(*ref);
     const bool useRef = ref && ref->frame && !ref->frame->isNull() && ref->id[0];
     const qreal dprNow = devicePixelRatioF();
     if (blend == BlendMode::Difference) {
         // What is already drawn here becomes uDst (the stack is single-sampled off screen).
-        const QSize dev(int(width() * dprNow), int(height() * dprNow));
+        const QSize dev(qRound(width() * dprNow), qRound(height() * dprNow));
+        if (dev.isEmpty()) return;
         if (!m_dstTex) glGenTextures(1, &m_dstTex);
         glActiveTexture(GL_TEXTURE6);
         glBindTexture(GL_TEXTURE_2D, m_dstTex);
@@ -833,9 +1186,11 @@ void Viewport::drawTexture(Tex& t, const QRectF& mediaRect, float opacity, const
     const float l = nx(r.left()), rt = nx(r.right()), tp = ny(r.top()), b = ny(r.bottom());
     // Mirrored view: the quad stays put, the texture runs the other way.
     const float u0 = m_flipH ? 1.f : 0.f, u1 = m_flipH ? 0.f : 1.f;
+    // The downsample pass renders into an FBO whose rows run bottom-up, so its V is inverted.
+    const float vTop = vFlip ? 1.f : 0.f, vBottom = vFlip ? 0.f : 1.f;
     const float verts[] = {
-        l, tp, u0, 0,   l, b, u0, 1,   rt, b, u1, 1,
-        l, tp, u0, 0,   rt, b, u1, 1,  rt, tp, u1, 0,
+        l, tp, u0, vTop,     l, b, u0, vBottom,   rt, b, u1, vBottom,
+        l, tp, u0, vTop,     rt, b, u1, vBottom,  rt, tp, u1, vTop,
     };
 
     const qreal dpr = devicePixelRatioF();
@@ -879,7 +1234,11 @@ void Viewport::drawTexture(Tex& t, const QRectF& mediaRect, float opacity, const
     m_program.setUniformValue("uInk", vec(m_filter.ink));
     m_program.setUniformValue("uPaper", vec(m_filter.paper));
     m_program.setUniformValue("uAccent", vec(m_filter.accent));
-    m_program.setUniformValue("uTexel", QVector2D(1.f / float(std::max(1, t.frame->width())), 1.f / float(std::max(1, t.frame->height()))));
+    // uTexel and pixel peeping must follow the texture actually sampled (the FBO when a reduced
+    // playback resolution is active), not the native frame size.
+    const QSize texSize = t.size[0].isEmpty()
+        ? QSize(std::max(1, t.frame->width()), std::max(1, t.frame->height())) : t.size[0];
+    m_program.setUniformValue("uTexel", QVector2D(1.f / float(texSize.width()), 1.f / float(texSize.height())));
     m_program.setUniformValue("uRef0", 3);
     m_program.setUniformValue("uRef1", 4);
     m_program.setUniformValue("uRef2", 5);
@@ -892,9 +1251,24 @@ void Viewport::drawTexture(Tex& t, const QRectF& mediaRect, float opacity, const
     }
     m_program.setUniformValue("uBlend", int(blend));
     m_program.setUniformValue("uViewport", QVector2D(float(width() * dprNow), float(height() * dprNow)));
+    {
+        const QVector<adjust::Slot> fx = m_drawAdjust ? adjust::shaderSlots(*m_drawAdjust) : QVector<adjust::Slot>();
+        GLint kinds[adjust::kMaxSlots] = {};
+        GLfloat amounts[adjust::kMaxSlots] = {};
+        QVector4D params[adjust::kMaxSlots];
+        for (qsizetype i = 0; i < fx.size(); ++i) {
+            kinds[i] = fx[i].kind;
+            amounts[i] = fx[i].amount;
+            params[i] = QVector4D(fx[i].p[0], fx[i].p[1], fx[i].p[2], fx[i].p[3]);
+        }
+        m_program.setUniformValue("uAdjCount", int(fx.size()));
+        m_program.setUniformValueArray("uAdjKind", kinds, adjust::kMaxSlots);
+        m_program.setUniformValueArray("uAdjAmt", amounts, adjust::kMaxSlots, 1);
+        m_program.setUniformValueArray("uAdjP", params, adjust::kMaxSlots);
+    }
 
     // Nearest filtering once a media pixel covers more than ~1.5 screen pixels (pixel peeping).
-    const bool pixelPeep = (r.width() / std::max(1, t.frame->width())) * dpr > 1.5;
+    const bool pixelPeep = (r.width() / std::max(1, texSize.width())) * dpr > 1.5;
     const int planes = t.layout == 1 ? 3 : t.layout == 2 ? 2 : 1;
     const int refPlanes = filter && useRef ? (ref->layout == 1 ? 3 : ref->layout == 2 ? 2 : 1) : 0;
     for (int i = 0; i < refPlanes; ++i) {
@@ -956,6 +1330,7 @@ void Viewport::drawFramebuffer(GLuint texture)
     m_program.setUniformValue("uFilter", 0);
     m_program.setUniformValue("uRefLayout", -1);
     m_program.setUniformValue("uBlend", 0);
+    m_program.setUniformValue("uAdjCount", 0);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, texture);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
@@ -981,35 +1356,58 @@ void Viewport::drawGhosts(int side)
         const QRectF clip = layerClip(g.side);
         // A ghost has its own previous frame, so motion highlight would compare the wrong pictures.
         const bool plate = m_filter.mode == AnalysisFilter::Mode::MovingSilhouette;
+        m_drawAdjust = g.side == 0 ? &m_aAdjust : nullptr;  // A's ghosts look like A
         drawTexture(m_ghostTex[i], g.side ? compareRect() : primaryRect(), float(g.opacity), comparing ? &clip : nullptr,
                     g.tint, float(g.tintStrength), plate ? (g.side ? &m_bRef : &m_aRef) : nullptr, BlendMode::Normal,
                     m_filter.mode != AnalysisFilter::Mode::MotionHighlight);
     }
+    m_drawAdjust = nullptr;
 }
 
 void Viewport::drawVideoStack()
 {
+    if (!m_shaderReady) return;
     // Track order: lower tracks first, the edited picture (A) at its own track, higher ones over it.
     bool difference = m_aBlend == BlendMode::Difference;
     for (const QVector<LayerTex>* list : { &m_below, &m_above })
         for (const LayerTex& l : *list) difference = difference || (l.blend == BlendMode::Difference && l.tex.frame);
     const qreal dpr = devicePixelRatioF();
-    const QSize dev(int(width() * dpr), int(height() * dpr));
+    const QSize dev(qRound(width() * dpr), qRound(height() * dpr));
+    if (dev.isEmpty()) return;
     if (difference) {
         if (!m_stackFbo || m_stackFbo->size() != dev) {
             delete m_stackFbo;
             m_stackFbo = new QOpenGLFramebufferObject(dev, QOpenGLFramebufferObject::NoAttachment, GL_TEXTURE_2D, GL_RGBA8);
+            if (!m_stackFbo->isValid()) {
+                delete m_stackFbo;
+                m_stackFbo = nullptr;
+            }
         }
-        m_stackFbo->bind();
-        glViewport(0, 0, dev.width(), dev.height());
-        glClearColor(Pal::viewer.redF(), Pal::viewer.greenF(), Pal::viewer.blueF(), 1.0f);
-        glClear(GL_COLOR_BUFFER_BIT);
+        if (m_stackFbo && m_stackFbo->isValid()) {
+            m_stackFbo->bind();
+            glViewport(0, 0, dev.width(), dev.height());
+            glClearColor(Pal::viewer.redF(), Pal::viewer.greenF(), Pal::viewer.blueF(), 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+        } else {
+            difference = false;
+        }
     }
     const float base = float(m_videoOpacity);
-    for (LayerTex& l : m_below) drawTexture(l.tex, l.rect, l.opacity * base, nullptr, QColor(), 0.f, &l.ref, l.blend);
-    drawTexture(m_a, primaryRect(), m_aOpacity * base, nullptr, QColor(), 0.f, &m_aRef, m_aBlend);
+    // Each picture with its own clip's adjustments (fx); m_drawAdjust is read by drawTexture.
+    // Its layer styles (shadow, glow, stroke) go under it first.
+    auto draw = [&](LayerTex& l) {
+        if (l.tex.frame) drawStyles(l.rect, l.adjust, l.opacity * base);
+        m_drawAdjust = &l.adjust;
+        drawTexture(l.tex, l.rect, l.opacity * base, nullptr, QColor(), 0.f, &l.ref, l.blend);
+    };
+    for (LayerTex& l : m_below) draw(l);
+    const float aOpacity = m_aOpacity * float(adjust::opacityFactor(m_aAdjust)) * base;
+    if (m_a.frame) drawStyles(primaryRect(), m_aAdjust, aOpacity);
+    m_drawAdjust = &m_aAdjust;
+    drawTexture(m_a, primaryRect(), aOpacity, nullptr, QColor(), 0.f, &m_aRef, m_aBlend);
     drawGhosts(0);  // A's onion skin belongs to A's track: higher tracks still cover it
-    for (LayerTex& l : m_above) drawTexture(l.tex, l.rect, l.opacity * base, nullptr, QColor(), 0.f, &l.ref, l.blend);
+    for (LayerTex& l : m_above) draw(l);
+    m_drawAdjust = nullptr;
     if (difference) {
         glBindFramebuffer(GL_FRAMEBUFFER, defaultFramebufferObject());
         glViewport(0, 0, dev.width(), dev.height());
@@ -1017,7 +1415,118 @@ void Viewport::drawVideoStack()
     }
 }
 
+void Viewport::drawStyles(const QRectF& rect, const AdjustStack& stack, float opacity)
+{
+    if (!m_styleReady || rect.isEmpty() || opacity <= 0.f || !adjust::hasStyles(stack)) return;
+    // Only on the canvas, like an exported frame.
+    const QRectF canvas(QPointF(0, 0), QSizeF(m_media));
+    const QTransform xf = mediaToWidget();
+    const float W = float(width()), H = float(height());
+    auto nx = [&](qreal x) { return float(2.0 * x / W - 1.0); };
+    auto ny = [&](qreal y) { return float(1.0 - 2.0 * y / H); };
+    m_styleProgram.bind();
+    m_vbo.bind();
+    m_styleProgram.enableAttributeArray(0);
+    m_styleProgram.enableAttributeArray(1);
+    m_styleProgram.setUniformValue("uBox", QVector4D(float(rect.center().x()), float(rect.center().y()),
+                                                     float(rect.width() / 2), float(rect.height() / 2)));
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    for (const Adjustment& a : adjust::styles(stack)) {
+        const QRectF area = adjust::styleBounds(a, rect) & canvas;
+        if (area.isEmpty()) continue;
+        const QRectF r = xf.mapRect(area);
+        const float l = nx(r.left()), rt = nx(r.right()), tp = ny(r.top()), b = ny(r.bottom());
+        const float u0 = float(area.left()), u1 = float(area.right()), v0 = float(area.top()), v1 = float(area.bottom());
+        const float verts[] = {
+            l, tp, u0, v0,   l, b, u0, v1,   rt, b, u1, v1,
+            l, tp, u0, v0,   rt, b, u1, v1,  rt, tp, u1, v0,
+        };
+        m_vbo.allocate(verts, sizeof verts);
+        m_styleProgram.setAttributeBuffer(0, GL_FLOAT, 0, 2, 4 * sizeof(float));
+        m_styleProgram.setAttributeBuffer(1, GL_FLOAT, 2 * sizeof(float), 2, 4 * sizeof(float));
+        const QPointF off = adjust::shadowOffset(a);
+        const QColor c = a.color.isValid() ? a.color : QColor(0, 0, 0);
+        m_styleProgram.setUniformValue("uKind", int(a.kind));
+        m_styleProgram.setUniformValue("uP", QVector4D(float(a.p[0]), float(a.p[1]), float(a.p[2]), float(a.p[3])));
+        m_styleProgram.setUniformValue("uOffset", QVector2D(float(off.x()), float(off.y())));
+        m_styleProgram.setUniformValue("uColor", QVector4D(float(c.redF()), float(c.greenF()), float(c.blueF()),
+                                                           float(std::clamp(a.amount, 0.0, 1.0)) * std::clamp(opacity, 0.f, 1.f)));
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    }
+    glDisable(GL_BLEND);
+    m_styleProgram.disableAttributeArray(0);
+    m_styleProgram.disableAttributeArray(1);
+    m_vbo.release();
+    m_styleProgram.release();
+}
+
 // ================================================================== painting
+
+// The viewer's GL surface has no multisampling (see main.cpp), and without it QPainter's GL
+// engine ignores the Antialiasing hint for paths and polygons, so annotations came out jagged.
+// When anti-aliasing is on, the annotations are rendered by the raster engine (true coverage AA,
+// identical to exported frames) into an image covering only their on-screen bounds, at device
+// resolution, and that image is composited over the picture 1:1.
+void Viewport::paintAnnotationsSmooth(QPainter& p)
+{
+    const bool drawing = m_draft.has_value();
+    const QString editing = m_textEdit && m_textEdit->isVisible() ? m_textAnn.id : QString();
+    const int draftSide = m_compare != CompareMode::Off ? 0 : m_side;
+
+    // On-screen bounds of everything that will be drawn (outline + pen width + arrow heads).
+    QRectF bounds;
+    auto include = [&](const Annotation& a, const QSizeF& lm, const QTransform& t) {
+        const double scale = std::sqrt(std::abs(t.determinant()));
+        const double reach = (a.size * (a.penStyle == QLatin1String("highlighter") ? 2.0 : 1.0) * 1.5 +
+                              15.0 * a.scale + a.size * 1.2) * std::max(1.0, std::max(a.stretchX, a.stretchY));
+        const double pad = reach * scale + 3.0;
+        bounds |= t.mapRect(AnnotationPainter::outline(a, lm).boundingRect()).adjusted(-pad, -pad, pad, pad);
+    };
+    for (int side = 0; side < 2; ++side) {
+        if (!sideEditable(side)) continue;
+        const QSizeF lm(layerMedia(side));
+        const QTransform t = annoToWidget(side);
+        for (const Ghost& g : m_ghosts)
+            if (g.side == side) include(g.annotation, lm, t);
+        for (const Item& item : m_layers[side])
+            if (item.annotation.id != editing) include(item.annotation, lm, t);
+        if (m_draft && side == draftSide) include(*m_draft, lm, t);
+    }
+    bounds &= QRectF(rect());
+    if (bounds.isEmpty()) return;
+
+    // Snap to whole device pixels so the overlay maps 1:1 (no resampling blur).
+    const qreal dpr = devicePixelRatioF();
+    const QRect dev = QRectF(bounds.topLeft() * dpr, bounds.size() * dpr).toAlignedRect();
+    if (dev.isEmpty()) return;
+    const QRectF target(QPointF(dev.topLeft()) / dpr, QSizeF(dev.size()) / dpr);
+
+    if (m_annoOverlay.size() != dev.size()) m_annoOverlay = QImage(dev.size(), QImage::Format_ARGB32_Premultiplied);
+    m_annoOverlay.setDevicePixelRatio(dpr);
+    m_annoOverlay.fill(Qt::transparent);  // buffer is reused while the bounds keep their size
+    {
+        QPainter ip(&m_annoOverlay);
+        ip.setRenderHints(QPainter::Antialiasing | QPainter::TextAntialiasing | QPainter::SmoothPixmapTransform);
+        const QTransform shift = QTransform::fromTranslate(-target.left(), -target.top());
+        for (int side = 0; side < 2; ++side) {
+            if (!sideEditable(side)) continue;
+            const QSizeF lm(layerMedia(side));
+            ip.setWorldTransform(annoToWidget(side) * shift);
+            for (const Ghost& g : m_ghosts)
+                if (g.side == side) AnnotationPainter::paint(ip, g.annotation, lm, g.opacity, false, g.tint);
+            for (const Item& item : m_layers[side])
+                if (item.annotation.id != editing)
+                    AnnotationPainter::paint(ip, item.annotation, lm, 1.0, drawing && side == m_side && item.inherited);
+            if (m_draft && side == draftSide) AnnotationPainter::paint(ip, shapedDraft(), lm, 1.0, false);
+        }
+    }
+    p.save();
+    p.resetTransform();
+    p.setRenderHint(QPainter::SmoothPixmapTransform, false);
+    p.drawImage(target.topLeft(), m_annoOverlay);
+    p.restore();
+}
 
 void Viewport::paintGL()
 {
@@ -1028,24 +1537,45 @@ void Viewport::paintGL()
     const double s = displayScale();
 
     QPainter p(this);
-    p.beginNativePainting();
-    const qreal dpr = devicePixelRatioF();
-    glViewport(0, 0, int(width() * dpr), int(height() * dpr));
-    glClearColor(Pal::viewer.redF(), Pal::viewer.greenF(), Pal::viewer.blueF(), 1.0f);
-    glClear(GL_COLOR_BUFFER_BIT);
+    if (m_shaderReady) {
+        p.beginNativePainting();
+        const qreal dpr = devicePixelRatioF();
+        glViewport(0, 0, std::max(1, qRound(width() * dpr)), std::max(1, qRound(height() * dpr)));
+        glClearColor(Pal::viewer.redF(), Pal::viewer.greenF(), Pal::viewer.blueF(), 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
 
-    drawVideoStack();
-    if (comparing && m_b.frame) {
-        const QRectF br = compareRect();
-        if (m_compare == CompareMode::Wipe) {
-            const QRectF clip(QPointF(msize.width() * m_wipe, 0), QPointF(msize.width(), msize.height()));
-            drawTexture(m_b, br, float(m_videoOpacity), &clip, QColor(), 0.f, &m_bRef);
-        } else {
-            drawTexture(m_b, br, m_compare == CompareMode::Blend ? 0.5f : float(m_videoOpacity), nullptr, QColor(), 0.f, &m_bRef);
+        drawVideoStack();
+        if (comparing && m_b.frame) {
+            const QRectF br = compareRect();
+            m_drawAdjust = &m_bAdjust;
+            if (m_compare == CompareMode::Wipe) {
+                const QRectF clip(QPointF(msize.width() * m_wipe, 0), QPointF(msize.width(), msize.height()));
+                drawTexture(m_b, br, float(m_videoOpacity), &clip, QColor(), 0.f, &m_bRef);
+            } else {
+                drawTexture(m_b, br, m_compare == CompareMode::Blend ? 0.5f : float(m_videoOpacity), nullptr, QColor(), 0.f, &m_bRef);
+            }
+            m_drawAdjust = nullptr;
+        }
+        if (comparing && m_compare == CompareMode::Grid)
+            for (int i = 0; i < 2; ++i)
+                if (m_extra[i].frame) {
+                    const QSizeF cell(m_media);
+                    const QRectF r = fitInto(QSizeF(m_extraSize[i].isValid() ? m_extraSize[i] : m_media),
+                                             QRectF(QPointF(i == 0 ? 0 : cell.width(), cell.height()), cell));
+                    drawTexture(m_extra[i], r, float(m_videoOpacity), nullptr, QColor(), 0.f, nullptr);
+                }
+        drawGhosts(1);
+        p.endNativePainting();
+    } else {
+        // Software fallback when an old/broken GPU driver cannot compile GLSL shaders.
+        p.fillRect(rect(), Pal::viewer);
+        if (m_a.frame && !m_a.frame->isNull()) {
+            QImage img = m_a.frame->toImage();
+            if (m_flipH) img = img.mirrored(true, false);
+            p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+            p.drawImage(xf.mapRect(primaryRect()), img);
         }
     }
-    drawGhosts(1);
-    p.endNativePainting();
 
     p.setRenderHint(QPainter::Antialiasing, true);
     p.setTransform(xf);
@@ -1058,6 +1588,15 @@ void Viewport::paintGL()
         p.setFont(f);
         p.drawText(rect(), Qt::AlignCenter, m_placeholder);
         return;
+    }
+
+    if (m_analysisGrid && m_a.frame) {
+        p.save();
+        p.resetTransform();
+        const QRectF videoRect = xf.mapRect(mediaRect);
+        m_analysisGrid->paint(p, videoRect);
+        p.restore();
+        p.setTransform(xf);
     }
 
     if (m_showGrid) {
@@ -1085,35 +1624,29 @@ void Viewport::paintGL()
       }
     }
 
-    if (m_showAnnotations) {
+    if (m_showAnnotations && AnnotationPainter::antialiasing()) {
+        paintAnnotationsSmooth(p);
+        p.setTransform(xf);
+    } else if (m_showAnnotations) {
+        // Anti-aliasing off: the GL paint engine draws directly (no multisampling, hard edges).
         const bool drawing = m_draft.has_value();
         const QString editing = m_textEdit && m_textEdit->isVisible() ? m_textAnn.id : QString();
         for (int side = 0; side < 2; ++side) {
             if (!sideEditable(side)) continue;
             const QSizeF lm(layerMedia(side));
             p.save();
-            if (comparing) p.setClipRect(annotationClip(side));  // partition only, including the space outside the image
+            // Compare mode: annotations on a single canvas, no A/B boundary — draw across the
+            // entire viewer without clipping.
             p.setTransform(annoToWidget(side));
             for (const Ghost& g : m_ghosts)
                 if (g.side == side) AnnotationPainter::paint(p, g.annotation, lm, g.opacity, false, g.tint);
             for (const Item& item : m_layers[side])
                 if (item.annotation.id != editing)
                     AnnotationPainter::paint(p, item.annotation, lm, 1.0, drawing && side == m_side && item.inherited);
-            if (m_draft && side == m_side) AnnotationPainter::paint(p, *m_draft, lm, 1.0, false);
+            if (m_draft && side == (m_compare != CompareMode::Off ? 0 : m_side)) AnnotationPainter::paint(p, shapedDraft(), lm, 1.0, false);
             p.restore();
         }
         p.setTransform(xf);
-    }
-    if (sideEditable(1) && m_compare != CompareMode::Blend) {
-        // thin outline on the side that receives edits
-        const QRectF r = layerClip(m_side);
-        p.save();
-        p.resetTransform();
-        QPen pen(QColor(217, 119, 87, 210), 1.5);
-        p.setPen(pen);
-        p.setBrush(Qt::NoBrush);
-        p.drawRect(xf.mapRect(r).adjusted(-1.5, -1.5, 1.5, 1.5));
-        p.restore();
     }
 
     if (m_showTracks) {
@@ -1167,7 +1700,15 @@ void Viewport::paintGL()
             const QPointF c = (box[i] + box[(i+1)%4]) / 2;
             p.drawRect(QRectF(c.x()-4, c.y()-4, 8, 8));
         }
+        // Item #41 (4): corner-radius handle just inside the first corner (white like the others).
+        if (QPointF rh; radiusHandle(g, &rh)) {
+            const QPointF c = ax.map(rh);
+            p.setPen(QPen(QColor(0, 0, 0, 160), 1));
+            p.setBrush(Pal::textStrong);
+            p.drawEllipse(c, 4.5, 4.5);
+        }
     }
+    if (isEditingShape()) QTimer::singleShot(0, this, &Viewport::positionShapeOptions);
     if (m_drag == Drag::Marquee) {
         const QRectF r = annoXf().mapRect(m_marquee);
         p.setPen(QPen(QColor(255, 255, 255, 170), 1, Qt::DashLine));
@@ -1206,7 +1747,40 @@ void Viewport::paintGL()
         } else {
             label(mediaRect, "A", m_labelA, false, m_b.frame && m_side == 0);
             label(compareRect(), m_compare == CompareMode::Blend ? "B 50%" : "B", m_labelB, m_compare == CompareMode::Blend, m_side == 1);
+            if (m_compare == CompareMode::Grid)
+                for (int i = 0; i < 2; ++i)
+                    if (m_extra[i].frame)
+                        label(QRectF(QPointF(i == 0 ? 0 : msize.width(), msize.height()), msize), i == 0 ? "C" : "D", m_extraLabel[i], false, false);
         }
+        // Item #41 (9)(10): empty panes offer a "+" to pick / open a video for them.
+        p.save();
+        p.resetTransform();
+        for (int slot = 0; slot < 4; ++slot) {
+            if (!compareSlotEmpty(slot)) continue;
+            const QRectF cell = compareSlotWidgetRect(slot);
+            if (cell.width() < 40 || cell.height() < 40) continue;
+            const bool hot = m_compareHot == slot;
+            const bool wholeCell = m_compare == CompareMode::SideBySide || m_compare == CompareMode::TopBottom || m_compare == CompareMode::Grid;
+            if (wholeCell) {
+                QPen frame(QColor(255, 255, 255, hot ? 150 : 70), 1.2, Qt::DashLine);
+                frame.setDashPattern({ 5, 4 });
+                p.setPen(frame);
+                p.setBrush(QColor(255, 255, 255, hot ? 16 : 6));
+                p.drawRoundedRect(cell.adjusted(8, 8, -8, -8), 10, 10);
+            }
+            const QPointF c = cell.center();
+            const double r = 26;
+            p.setPen(QPen(QColor(0, 0, 0, 120), 1));
+            p.setBrush(QColor(20, 20, 19, hot ? 235 : 200));
+            p.drawEllipse(c, r, r);
+            p.setPen(QPen(QColor(255, 255, 255, hot ? 255 : 210), 2.4, Qt::SolidLine, Qt::RoundCap));
+            p.drawLine(c + QPointF(-10, 0), c + QPointF(10, 0));
+            p.drawLine(c + QPointF(0, -10), c + QPointF(0, 10));
+            p.setPen(QColor(255, 255, 255, hot ? 235 : 170));
+            const QString hint = slot == 0 ? L("Add a video", "영상 추가") : L("Add a video to compare", "비교할 영상 추가");
+            p.drawText(QRectF(c.x() - 120, c.y() + r + 6, 240, 20), Qt::AlignHCenter | Qt::AlignTop, hint);
+        }
+        p.restore();
     }
 
     if (m_tool == Tool::Eraser && m_hover.x() >= 0) {
@@ -1307,31 +1881,60 @@ void Viewport::applyDrag(const QPointF& mp, Qt::KeyboardModifiers mods)
             if (mods & Qt::ShiftModifier) (std::abs(d.x()) > std::abs(d.y()) ? d.ry() : d.rx()) = 0;  // axis lock
             AnnotationTransform::translate(a, d, m);
         } else if (m_drag == Drag::Scale) {
-            const QPointF start = m_pressMedia - m_gizmoCenter, now = mp - m_gizmoCenter;
+            // Item #41 (5): handles follow the usual convention. The opposite corner / edge stays
+            // where it is (Alt: the centre does); a corner resizes width and height together
+            // (Shift or Ctrl: freely), an edge moves only its own side.
+            const bool fromCenter = (mods & Qt::AltModifier) != 0;
+            const QPointF anchor = fromCenter ? m_gizmoCenter : m_scaleAnchor;
+            const QPointF start = m_pressMedia - anchor, now = mp - anchor;
             auto dot = [](QPointF a, QPointF b) { return a.x()*b.x() + a.y()*b.y(); };
             auto ratio = [&](QPointF axis) {
                 const double d = dot(start, axis);
                 return std::abs(d) < 1e-6 ? 1.0 : std::clamp(dot(now, axis)/d, 0.02, 100.0);
             };
+            const bool corner = m_resizeHandle >= 0 && m_resizeHandle < 4;
+            const bool vertical = m_resizeHandle == 4 || m_resizeHandle == 6;
             double x = ratio(m_scaleAxisX), y = ratio(m_scaleAxisY);
-            if (m_resizeHandle == 4 || m_resizeHandle == 6) x = 1;
+            if (vertical) x = 1;
             if (m_resizeHandle == 5 || m_resizeHandle == 7) y = 1;
-            if (mods & Qt::ShiftModifier) {
-                const double k = m_resizeHandle == 4 || m_resizeHandle == 6 ? y : x;
-                AnnotationTransform::scaleAbout(a, k, m_gizmoCenter, m);
+            // Pictures keep their aspect ratio on the edges too unless Ctrl is held; Shift on an
+            // edge scales uniformly as before.
+            const bool uniform = corner ? !(mods & (Qt::ShiftModifier | Qt::ControlModifier))
+                                        : (mods & Qt::ShiftModifier) || (item->annotation.type == "image" && !(mods & Qt::ControlModifier));
+            if (uniform) {
+                double k = vertical ? y : x;
+                if (corner) {
+                    const double d = dot(start, start);
+                    k = d < 1e-9 ? 1.0 : std::clamp(dot(now, start) / d, 0.02, 100.0);
+                }
+                AnnotationTransform::scaleAbout(a, k, anchor, m);
+            } else if (m_sel.size() == 1) {
+                AnnotationTransform::stretchAbout(a, x, y, anchor, m);
             } else {
-              if (m_sel.size() == 1) {
-                AnnotationTransform::stretchAbout(a, x, y, m_gizmoCenter, m);
-              } else {
                 // A group uses the gizmo's axes for its positions and each item's local shape.
                 const QPointF c = AnnotationPainter::boundingBox(a, m).center();
-                const QPointF d = c - m_gizmoCenter;
+                const QPointF d = c - anchor;
                 AnnotationTransform::translate(a, m_scaleAxisX * (dot(d,m_scaleAxisX)*(x-1)) +
                                                    m_scaleAxisY * (dot(d,m_scaleAxisY)*(y-1)), m);
                 a.stretchX *= x;
                 a.stretchY *= y;
-              }
             }
+            // A single object: pin the fixed handle exactly (the outline's padding does not scale).
+            if (m_sel.size() == 1 && m_dragOrig.size() == 1) {
+                const QPointF cur = fromCenter || m_anchorHandle < 0 ? AnnotationPainter::boundingBox(a, m).center()
+                                                                     : handlePoint(AnnotationPainter::outline(a, m), m_anchorHandle);
+                AnnotationTransform::translate(a, anchor - cur, m);
+            }
+        } else if (m_drag == Drag::Radius) {
+            // Item #41 (4): the corner-radius handle moves along the corner's diagonal.
+            const QPolygonF box = AnnotationPainter::outline(a, m);
+            const QPointF ex = box[1] - box[0], ey = box[3] - box[0];
+            const double lx = std::max(1e-6, std::hypot(ex.x(), ex.y())), ly = std::max(1e-6, std::hypot(ey.x(), ey.y()));
+            const QPointF v = mp - box[0];
+            const double along = ((v.x()*ex.x() + v.y()*ex.y()) / lx + (v.x()*ey.x() + v.y()*ey.y()) / ly) / 2;
+            const double pad = a.type == "rect" ? 5.0 : 0.0;
+            const double px = std::clamp(along - pad, 0.0, std::min(lx, ly) / 2);
+            a.bgRadius = std::round(px / std::max(1e-6, std::abs(a.scale)));
         } else if (m_drag == Drag::Rotate) {
             double th = std::atan2(mp.y() - m_gizmoCenter.y(), mp.x() - m_gizmoCenter.x()) -
                         std::atan2(m_pressMedia.y() - m_gizmoCenter.y(), m_pressMedia.x() - m_gizmoCenter.x());
@@ -1351,8 +1954,13 @@ void Viewport::updateHoverCursor(const QPointF& pos)
     const QTransform xf = annoXf();
     if (g.valid) {
         if (dist(xf.map(g.rotateHandle), pos) < kHandle + 2) return setCursor(Qt::CrossCursor);
-        for (const QPointF& c : g.box)
-            if (dist(xf.map(c), pos) < kHandle + 2) return setCursor(Qt::SizeFDiagCursor);
+        if (QPointF rh; radiusHandle(g, &rh) && dist(xf.map(rh), pos) < kHandle + 1) return setCursor(Qt::PointingHandCursor);
+        for (int i = 0; i < 4; ++i)
+            if (dist(xf.map(g.box[i]), pos) < kHandle + 2) {
+                // The diagonal cursor along the corner's own diagonal.
+                const QPointF d = xf.map(g.box[i]) - xf.map(g.center);
+                return setCursor(d.x() * d.y() >= 0 ? Qt::SizeFDiagCursor : Qt::SizeBDiagCursor);
+            }
         for (int i = 0; i < 4; ++i)
             if (dist(xf.map((g.box[i]+g.box[(i+1)%4])/2), pos) < kHandle+2)
                 return setCursor(i%2 ? Qt::SizeHorCursor : Qt::SizeVerCursor);
@@ -1383,80 +1991,184 @@ QString Viewport::hitTrack(const QPointF& pos) const
 
 bool Viewport::isEditingText() const { return m_textEdit && m_textEdit->isVisible(); }
 
+namespace {
+
+// Colour chip for the compact text inspector: the colour over a checkerboard (so transparency
+// shows) with a light outline; a struck-through chip when the background is off.
+QIcon colorChipIcon(const QColor& color, bool enabled)
+{
+    const qreal dpr = qApp ? qApp->devicePixelRatio() : 1.0;
+    const int side = 16;
+    QPixmap pm(QSize(side, side) * dpr);
+    pm.setDevicePixelRatio(dpr);
+    pm.fill(Qt::transparent);
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing);
+    const QRectF r(1, 1, side - 2, side - 2);
+    QPainterPath clip;
+    clip.addRoundedRect(r, 3, 3);
+    p.setClipPath(clip);
+    p.fillRect(r, QColor(0x9a, 0x9a, 0x9a));
+    for (int y = 0; y < side; y += 4)
+        for (int x = (y / 4) % 2 * 4; x < side; x += 8) p.fillRect(QRectF(x, y, 4, 4), QColor(0x5a, 0x5a, 0x5a));
+    p.fillRect(r, color);
+    p.setClipping(false);
+    p.setPen(QPen(QColor(255, 255, 255, 190), 1.0));
+    p.setBrush(Qt::NoBrush);
+    p.drawRoundedRect(r, 3, 3);
+    if (!enabled) {
+        p.setPen(QPen(QColor(255, 255, 255, 220), 1.4));
+        p.drawLine(QPointF(3, side - 3), QPointF(side - 3, 3));
+    }
+    return QIcon(pm);
+}
+
+// Rounded-corner glyph for the background radius control (no Lucide icon shows a corner).
+QPixmap cornerRadiusGlyph(const QColor& color)
+{
+    const qreal dpr = qApp ? qApp->devicePixelRatio() : 1.0;
+    QPixmap pm(QSize(16, 16) * dpr);
+    pm.setDevicePixelRatio(dpr);
+    pm.fill(Qt::transparent);
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing);
+    p.setPen(QPen(color, 1.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    QPainterPath path(QPointF(3, 14));
+    path.lineTo(3, 9);
+    path.arcTo(QRectF(3, 2, 14, 14), 180, -90);
+    path.lineTo(14, 2);
+    p.drawPath(path);
+    p.setPen(QPen(color, 1.2, Qt::DotLine, Qt::RoundCap));
+    p.drawLine(QPointF(3, 2.6), QPointF(8, 2.6));
+    p.drawLine(QPointF(3.6, 2), QPointF(3.6, 7));
+    return pm;
+}
+
+} // namespace
+
 void Viewport::createTextOptions()
 {
+    // Item #29: compact two-row inspector. Row 1 = type (font, size, B/I, colour, opacity),
+    // row 2 = background (on/off, colour, opacity, corner radius) and apply / cancel.
+    // Every control is 28 px high; labels are icons with tooltips and accessible names.
     m_textOptions = new QWidget(this);
     m_textOptions->setObjectName("TextOptions");
     m_textOptions->setAttribute(Qt::WA_StyledBackground);
     m_textOptions->setAttribute(Qt::WA_NoMousePropagation);
-    m_textOptions->setStyleSheet("QWidget#TextOptions { background: #30302e; border: 1px solid #6e6c66; border-radius: 6px; }"
-                                 "QPushButton { padding: 5px 8px; } QDoubleSpinBox, QSpinBox { min-width: 52px; }"
-                                 "QLabel { color: #faf9f5; }"
-                                 "QFontComboBox { padding-right: 36px; }"
-                                 "QFontComboBox::drop-down { subcontrol-origin: padding; subcontrol-position: top right; width: 30px;"
-                                 " background: #484742; border-left: 1px solid #858279; border-top-right-radius: 5px; border-bottom-right-radius: 5px; }"
-                                 "QFontComboBox::drop-down:hover { background: #5c5a53; }"
-                                 "QFontComboBox::down-arrow { image: none; }"
-                                 "QSpinBox#TextOpacity { background: #1f1e1d; color: #faf9f5; border: 1px solid #858279;"
-                                 " font-size: 14px; font-weight: 600; padding: 5px 8px; min-width: 64px; }"
-                                 "QSlider#TextOpacitySlider::sub-page:horizontal { background: #e5e3db; }"
-                                 "QSlider#TextOpacitySlider::groove:horizontal { height: 5px; background: #6e6c66; }");
-    auto* layout = new QGridLayout(m_textOptions);
-    layout->setContentsMargins(10, 10, 10, 10);
-    layout->setSpacing(7);
+    // Styled by the global sheet (#TextOptions) so the floating inspector follows the same
+    // type scale, borders and indicator colours as the rest of the application.
+    constexpr int kH = 28;
+    auto* rows = new QVBoxLayout(m_textOptions);
+    rows->setContentsMargins(6, 6, 6, 6);
+    rows->setSpacing(4);
+    auto* top = new QHBoxLayout;
+    auto* bottom = new QHBoxLayout;
+    top->setSpacing(4);
+    bottom->setSpacing(4);
+    rows->addLayout(top);
+    rows->addLayout(bottom);
+    auto glyph = [this](const char* name, const QString& tip) {
+        auto* l = new QLabel(m_textOptions);
+        l->setPixmap(Icons::pixmap(QString::fromLatin1(name), Pal::textDim, 16));
+        l->setFixedSize(18, kH);
+        l->setAlignment(Qt::AlignCenter);
+        l->setToolTip(tip);
+        return l;
+    };
+    auto button = [this](const char* name, const QString& tip, bool checkable = false) {
+        auto* b = new QPushButton(m_textOptions);
+        b->setObjectName(name);
+        b->setCheckable(checkable);
+        b->setFixedSize(kH, kH);
+        b->setToolTip(tip);
+        b->setAccessibleName(tip);
+        b->setIconSize(QSize(16, 16));
+        return b;
+    };
+    auto percent = [this](const char* name, const QString& tip, const QString& accessible) {
+        auto* sp = new QSpinBox(m_textOptions);
+        sp->setObjectName(name);
+        sp->setRange(0, 100);
+        sp->setSuffix(" %");
+        sp->setAlignment(Qt::AlignCenter);
+        sp->setFixedSize(66, kH);
+        sp->setToolTip(tip);
+        sp->setAccessibleName(accessible);
+        sp->setKeyboardTracking(false);
+        return sp;
+    };
+
     auto* family = new InspectorFontComboBox(m_textOptions);
     family->setItemDelegate(new NeutralFontIconDelegate(family->itemDelegate(), family));
     family->setObjectName("TextFontFamily");
-    family->setMinimumWidth(70);
+    family->setMinimumWidth(110);
+    family->setFixedHeight(kH);
     family->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
     family->setToolTip(L("Font", "글꼴"));
-    family->setMinimumHeight(30);
+    family->setAccessibleName(family->toolTip());
     auto* size = new QDoubleSpinBox(m_textOptions);
     size->setObjectName("TextFontSize");
     size->setRange(1, 2000); size->setDecimals(1); size->setSuffix(" px");
     size->setKeyboardTracking(false);
+    size->setFixedSize(84, kH);
     size->setToolTip(L("Font size (media pixels)", "글자 크기 (미디어 픽셀)"));
-    layout->addWidget(family, 0, 0, 1, 4);
-    layout->addWidget(size, 0, 4, 1, 2);
-    auto button = [&](const char* name, const QString& label, int row, int col, bool checkable = false) {
-        auto* b = new QPushButton(label, m_textOptions);
-        b->setObjectName(name); b->setCheckable(checkable);
-        layout->addWidget(b, row, col);
-        return b;
-    };
-    auto* bold = button("TextBold", "B", 1, 0, true);
+    size->setAccessibleName(size->toolTip());
+    auto* bold = button("TextBold", L("Bold", "굵게"), true);
+    bold->setText("B");
     QFont bf = bold->font(); bf.setBold(true); bold->setFont(bf);
-    bold->setToolTip(L("Bold", "굵게"));
-    auto* italic = button("TextItalic", "I", 1, 1, true);
+    auto* italic = button("TextItalic", L("Italic", "기울임"), true);
+    italic->setText("I");
     QFont it = italic->font(); it.setItalic(true); italic->setFont(it);
-    italic->setToolTip(L("Italic", "기울임"));
-    auto* color = button("TextColor", L("Color", "글자색"), 1, 2);
-    color->setToolTip(L("Text Color", "글자색"));
-    auto* bg = new QCheckBox(L("Background", "배경"), m_textOptions);
+    auto* color = button("TextColor", L("Text Color", "글자색"));
+    auto* opacity = percent("TextOpacity", L("Text opacity: 0% transparent, 100% opaque", "글자 불투명도: 0% 투명, 100% 불투명"),
+                            L("Text opacity (%)", "글자 불투명도 (%)"));
+    top->addWidget(family, 1);
+    top->addWidget(size);
+    top->addWidget(bold);
+    top->addWidget(italic);
+    top->addWidget(color);
+    top->addWidget(glyph("blend", opacity->toolTip()));
+    top->addWidget(opacity);
+
+    auto* bg = new QCheckBox(m_textOptions);
     bg->setObjectName("TextBackground");
-    layout->addWidget(bg, 1, 3, 1, 2);
-    auto* bgColor = button("TextBackgroundColor", L("Color", "배경색"), 1, 5);
-    bgColor->setToolTip(L("Background Color", "배경색"));
-    layout->addWidget(new QLabel(L("Opacity", "불투명도"), m_textOptions), 2, 0, 1, 2);
-    auto* opacity = new QSpinBox(m_textOptions);
-    opacity->setObjectName("TextOpacity"); opacity->setRange(0, 100); opacity->setSuffix(" %");
-    opacity->setAlignment(Qt::AlignCenter);
-    opacity->setMinimumHeight(32);
-    opacity->setToolTip(L("Text opacity: 0% transparent, 100% opaque", "글자 불투명도: 0% 투명, 100% 불투명"));
-    opacity->setAccessibleName(L("Text opacity (%)", "글자 불투명도 (%)"));
-    opacity->setKeyboardTracking(false);
-    auto* opacitySlider = new QSlider(Qt::Horizontal, m_textOptions);
-    opacitySlider->setObjectName("TextOpacitySlider");
-    opacitySlider->setRange(0, 100);
-    opacitySlider->setMinimumWidth(90);
-    opacitySlider->setToolTip(opacity->toolTip());
-    opacitySlider->setAccessibleName(opacity->accessibleName());
-    layout->addWidget(opacitySlider, 2, 2, 1, 3);
-    layout->addWidget(opacity, 2, 5);
-    auto* done = button("TextDone", L("Apply", "적용"), 3, 4);
-    auto* cancel = button("TextCancel", L("Cancel", "취소"), 3, 5);
-    connect(opacitySlider, &QSlider::valueChanged, opacity, &QSpinBox::setValue);
-    connect(opacity, &QSpinBox::valueChanged, opacitySlider, &QSlider::setValue);
+    bg->setIcon(Icons::icon("background-color"));
+    bg->setIconSize(QSize(16, 16));
+    bg->setFixedHeight(kH);
+    bg->setToolTip(L("Background", "배경"));
+    bg->setAccessibleName(bg->toolTip());
+    auto* bgColor = button("TextBackgroundColor", L("Background Color", "배경색"));
+    auto* bgOpacity = percent("TextBgOpacity", L("Background opacity: 0% transparent, 100% opaque", "배경 불투명도: 0% 투명, 100% 불투명"),
+                              L("Background opacity (%)", "배경 불투명도 (%)"));
+    // Item #29 (2): user-set corner radius of the background box. "Auto" keeps the old look
+    // (14 % of the font size, 2..10 px); 0 gives square corners.
+    auto* radius = new QSpinBox(m_textOptions);
+    radius->setObjectName("TextBgRadius");
+    radius->setRange(-1, 200);
+    radius->setSpecialValueText(L("Auto", "자동"));
+    radius->setSuffix(" px");
+    radius->setAlignment(Qt::AlignCenter);
+    radius->setFixedSize(76, kH);
+    radius->setKeyboardTracking(false);
+    radius->setToolTip(L("Background corner radius in font pixels (Auto: follows the font size, 0: square)",
+                         "배경 모서리 반경, 글자 픽셀 단위 (자동: 글자 크기에 맞춤, 0: 직각)"));
+    radius->setAccessibleName(L("Background corner radius (px)", "배경 모서리 반경 (px)"));
+    auto* done = button("TextDone", L("Apply", "적용"));
+    done->setIcon(QIcon(Icons::pixmap(QStringLiteral("check"), Pal::window, 16)));  // dark on the light primary button
+    auto* cancel = button("TextCancel", L("Cancel", "취소"));
+    cancel->setIcon(Icons::icon("close"));
+    bottom->addWidget(bg);
+    bottom->addWidget(bgColor);
+    bottom->addWidget(glyph("blend", bgOpacity->toolTip()));
+    bottom->addWidget(bgOpacity);
+    auto* cornerLabel = glyph("aspect-square", radius->toolTip());
+    cornerLabel->setPixmap(cornerRadiusGlyph(Pal::textDim));
+    bottom->addWidget(cornerLabel);
+    bottom->addWidget(radius);
+    bottom->addStretch(1);
+    bottom->addWidget(done);
+    bottom->addWidget(cancel);
+
     connect(family, &QFontComboBox::currentFontChanged, this, [this](const QFont& f) {
         m_textAnn.fontFamily = f.family(); positionTextEditor();
     });
@@ -1466,19 +2178,44 @@ void Viewport::createTextOptions()
     connect(bold, &QPushButton::toggled, this, [this](bool on) { m_textAnn.bold = on; positionTextEditor(); });
     connect(italic, &QPushButton::toggled, this, [this](bool on) { m_textAnn.italic = on; positionTextEditor(); });
     connect(opacity, &QSpinBox::valueChanged, this, [this](int v) { m_textAnn.opacity = v / 100.0; positionTextEditor(); });
+    auto enableBackground = [this] {
+        if (m_textAnn.useBg) return;
+        m_textAnn.useBg = true;
+        if (m_textAnn.bgColor.isEmpty()) m_textAnn.bgColor = "#202020";
+        syncTextOptions();
+    };
+    connect(bgOpacity, &QSpinBox::valueChanged, this, [this, enableBackground](int v) {
+        m_textAnn.bgOpacity = std::clamp(v / 100.0, 0.0, 1.0);
+        enableBackground();
+        positionTextEditor();
+    });
+    connect(radius, &QSpinBox::valueChanged, this, [this, enableBackground](int v) {
+        m_textAnn.bgRadius = v < 0 ? -1.0 : double(v);
+        QSettings().setValue("text/bgRadius", m_textAnn.bgRadius);  // new text starts with the last radius
+        enableBackground();
+        positionTextEditor();
+    });
     connect(bg, &QCheckBox::toggled, this, [this](bool on) {
         m_textAnn.useBg = on;
         if (m_textAnn.bgColor.isEmpty()) m_textAnn.bgColor = "#202020";
+        syncTextOptions();
         positionTextEditor();
     });
     auto chooseColor = [this](bool background) {
         m_textOptionDialog = true;
         const QColor initial = background ? QColor(m_textAnn.bgColor.isEmpty() ? "#202020" : m_textAnn.bgColor) : m_textAnn.color;
-        const QColor chosen = QColorDialog::getColor(initial, m_textOptions, background ? L("Background Color", "배경색") : L("Text Color", "글자색"));
+        const QColor chosen = pickColor(this, initial, background ? L("Background Color", "배경색") : L("Text Color", "글자색"));
         m_textOptionDialog = false;
         if (chosen.isValid()) {
-            if (background) { m_textAnn.bgColor = chosen.name(); m_textAnn.useBg = true; }
-            else m_textAnn.color = chosen;
+            if (background) {
+                m_textAnn.bgColor = chosen.name();
+                m_textAnn.useBg = true;
+            } else {
+                m_textAnn.color = chosen;
+                // Item #41 (3): the chosen colour becomes the brush, so the next text starts with it.
+                m_color = chosen;
+                emit brushPicked(chosen, m_brushSize);
+            }
             syncTextOptions(); positionTextEditor();
         }
         if (isEditingText()) m_textEdit->setFocus();
@@ -1501,8 +2238,19 @@ void Viewport::syncTextOptions()
     m_textOptions->findChild<QPushButton*>("TextBold")->setChecked(m_textAnn.bold);
     m_textOptions->findChild<QPushButton*>("TextItalic")->setChecked(m_textAnn.italic);
     m_textOptions->findChild<QSpinBox*>("TextOpacity")->setValue(qRound(m_textAnn.opacity * 100));
-    m_textOptions->findChild<QSlider*>("TextOpacitySlider")->setValue(qRound(m_textAnn.opacity * 100));
+    m_textOptions->findChild<QPushButton*>("TextColor")->setIcon(colorChipIcon(m_textAnn.color, true));
     m_textOptions->findChild<QCheckBox*>("TextBackground")->setChecked(m_textAnn.useBg);
+    QColor bg(m_textAnn.bgColor.isEmpty() ? QStringLiteral("#202020") : m_textAnn.bgColor);
+    if (!bg.isValid()) bg = QColor(0x20, 0x20, 0x20);
+    m_textOptions->findChild<QPushButton*>("TextBackgroundColor")->setIcon(colorChipIcon(bg, m_textAnn.useBg));
+    if (auto* bgOp = m_textOptions->findChild<QSpinBox*>("TextBgOpacity")) {
+        bgOp->setValue(qRound(std::clamp(m_textAnn.bgOpacity, 0.0, 1.0) * 100));
+        bgOp->setEnabled(m_textAnn.useBg);
+    }
+    if (auto* r = m_textOptions->findChild<QSpinBox*>("TextBgRadius")) {
+        r->setValue(m_textAnn.bgRadius < 0 ? -1 : qRound(std::min(m_textAnn.bgRadius, 200.0)));
+        r->setEnabled(m_textAnn.useBg);
+    }
     for (QWidget* w : widgets) w->blockSignals(false);
 }
 
@@ -1521,6 +2269,7 @@ void Viewport::beginTextEdit(const Annotation& a, bool isNew)
     // The argument may point into a layer replaced by finishTextEdit's signal.
     const Annotation next = a;
     if (isEditingText()) finishTextEdit(true);
+    finishShapeEdit(true);
     emit editStarted();
     if (!m_textEdit) {
         m_textEdit = new QPlainTextEdit(this);
@@ -1556,15 +2305,23 @@ void Viewport::positionTextEditor()
     const double px = std::max(6.0, a.fontSize * a.scale * a.stretchY * annoScale());
     f.setPixelSize(int(std::round(px)));
     // The app style sheet sets a global font size, so the size has to go into this widget's own sheet.
-    const QColor bg = a.useBg ? QColor(a.bgColor) : QColor(0, 0, 0, 60);
+    QColor bg = a.useBg ? QColor(a.bgColor.isEmpty() ? QStringLiteral("#202020") : a.bgColor) : QColor(0, 0, 0, 60);
+    if (a.useBg) {
+        if (!bg.isValid()) bg = QColor(0x20, 0x20, 0x20);
+        bg.setAlphaF(std::clamp(bg.alphaF() * a.bgOpacity * a.opacity, 0.0, 1.0));
+    }
     QString familyCss = a.fontFamily;
     familyCss.replace('\\', "\\\\"); familyCss.replace('"', "\\\"");
+    // The editor shows the background box with the same corner radius as the rendered text.
+    const double zoom = std::abs(a.stretchY) * annoScale();
+    const int cornerPx = a.useBg ? std::min(qRound(AnnotationPainter::textBackgroundRadius(a, QSizeF(1e6, 1e6)) * zoom), int(px * 0.6)) : 0;
     m_textEdit->setStyleSheet(QStringLiteral("QPlainTextEdit { font-family: \"%4\"; font-weight: %5; font-style: %6; font-size: %2px; background: %3;"
-                                             " color: %1; border: 1px dashed rgba(255,255,255,150); border-radius: 0; padding: 0;"
+                                             " color: %1; border: 1px dashed rgba(255,255,255,150); border-radius: %7px; padding: 0;"
                                              " selection-background-color: rgba(255,255,255,70); }")
                                   .arg(QColor(a.color.red(), a.color.green(), a.color.blue(), qRound(a.opacity * 255)).name(QColor::HexArgb))
                                   .arg(f.pixelSize()).arg(bg.name(QColor::HexArgb)).arg(familyCss)
-                                  .arg(a.bold ? "bold" : "normal").arg(a.italic ? "italic" : "normal"));
+                                  .arg(a.bold ? "bold" : "normal").arg(a.italic ? "italic" : "normal")
+                                  .arg(cornerPx));
     m_textEdit->setFont(f);
     const QFontMetricsF fm(f);
     double w = fm.horizontalAdvance(QStringLiteral("M")) * 2;
@@ -1581,7 +2338,8 @@ void Viewport::positionTextEditor()
     w *= a.stretchX / a.stretchY;
     m_textEdit->setGeometry(QRect(QPoint(int(origin.x()) - 2, int(origin.y()) - 2), QSize(int(w) + 6, int(h) + 2)));
     if (m_textOptions) {
-        const int panelWidth = std::min(width(), 470);
+        // Compact panel: just wide enough for both rows (the font list takes what is left).
+        const int panelWidth = std::min(width(), std::max(330, m_textOptions->layout()->minimumSize().width() + 40));
         m_textOptions->setFixedWidth(panelWidth);
         m_textOptions->adjustSize();
         const int panelX = std::clamp(m_textEdit->x(), 0, std::max(0, width() - panelWidth));
@@ -1618,22 +2376,294 @@ void Viewport::finishTextEdit(bool commit)
 
 void Viewport::commitTextEdit() { finishTextEdit(true); }
 
+// ================================================================== shape editing (Item #41)
+
+bool Viewport::radiusHandle(const Gizmo& g, QPointF* at) const
+{
+    if (!g.valid || m_sel.size() != 1 || g.box.size() != 4 || m_drag == Drag::Scale || m_drag == Drag::Rotate || m_drag == Drag::Radius) return false;
+    const Annotation* a = nullptr;
+    for (const Item& i : items())
+        if (m_sel.contains(i.annotation.id)) a = &i.annotation;
+    if (!a || a->locked || !AnnotationPainter::hasCornerRadius(*a)) return false;
+    const double s = std::max(1e-6, annoScale());
+    const QPointF ex = g.box[1] - g.box[0], ey = g.box[3] - g.box[0];
+    const double lx = std::hypot(ex.x(), ex.y()), ly = std::hypot(ey.x(), ey.y());
+    if (std::min(lx, ly) * s < 44) return false;  // too small on screen for a separate handle
+    const double pad = a->type == "rect" ? 5.0 : 0.0;
+    const double inset = std::min(std::max(pad + AnnotationPainter::cornerRadiusPx(*a, QSizeF(annoMedia())), 14.0 / s),
+                                  std::min(lx, ly) / 2);
+    if (at) *at = g.box[0] + ex / lx * inset + ey / ly * inset;
+    return true;
+}
+
+void Viewport::editShape(const QString& id)
+{
+    const Item* i = findItem(id);
+    if (!i || i->annotation.locked) return;
+    const QString type = i->annotation.type;
+    if (type != "rect" && type != "circle" && type != "line" && type != "arrow") return;
+    if (isEditingText()) finishTextEdit(true);
+    finishShapeEdit(true);
+    i = findItem(id);  // committing may have replaced the layer
+    if (!i) return;
+    if (!m_shapeOptions) createShapeOptions();
+    m_shapeEditId = id;
+    m_shapeAnn = m_shapeOriginal = i->annotation;
+    if (m_sel != QSet<QString>{ id }) {
+        m_sel = { id };
+        emit selectionChanged(1);
+    }
+    syncShapeOptions();
+    m_shapeOptions->show();
+    m_shapeOptions->raise();
+    positionShapeOptions();
+    update();
+}
+
+void Viewport::shapeChanged()
+{
+    if (!isEditingShape()) return;
+    if (Item* i = findItem(m_shapeEditId)) i->annotation = m_shapeAnn;
+    syncShapeOptions();
+    update();
+}
+
+void Viewport::finishShapeEdit(bool commit)
+{
+    if (m_shapeEditId.isEmpty()) return;
+    const QString id = std::exchange(m_shapeEditId, QString());
+    if (m_shapeOptions) m_shapeOptions->hide();
+    Item* i = findItem(id);
+    if (i && !commit) {
+        i->annotation = m_shapeOriginal;
+    } else if (i && m_shapeAnn.toJson() != m_shapeOriginal.toJson()) {
+        i->annotation = m_shapeAnn;
+        if (m_shapeAnn.type == "rect" || m_shapeAnn.type == "circle") {
+            // The next shape starts with this fill and corner radius.
+            QSettings s;
+            s.setValue("shape/fill", m_shapeAnn.useBg);
+            if (!m_shapeAnn.bgColor.isEmpty()) s.setValue("shape/fillColor", m_shapeAnn.bgColor);
+            s.setValue("shape/fillOpacity", m_shapeAnn.bgOpacity);
+            if (m_shapeAnn.type == "rect") s.setValue("shape/radius", std::max(0.0, m_shapeAnn.bgRadius));
+        }
+        // ...and with this line colour and thickness (they become the brush, as in the text editor).
+        if (m_shapeAnn.color != m_shapeOriginal.color || m_shapeAnn.size != m_shapeOriginal.size) {
+            m_color = m_shapeAnn.color;
+            m_brushSize = m_shapeAnn.size;
+            emit brushPicked(m_color, m_brushSize);
+        }
+        emit annotationsEdited({ m_shapeAnn });
+    }
+    setFocus();
+    update();
+}
+
+void Viewport::createShapeOptions()
+{
+    // Compact two-row inspector in the style of the text inspector: row 1 = line (thickness,
+    // colour, opacity), row 2 = fill (on/off, colour, opacity), corner radius, apply / cancel.
+    m_shapeOptions = new QWidget(this);
+    m_shapeOptions->setObjectName("ShapeOptions");
+    m_shapeOptions->setAttribute(Qt::WA_StyledBackground);
+    m_shapeOptions->setAttribute(Qt::WA_NoMousePropagation);
+    constexpr int kH = 28;
+    auto* rows = new QVBoxLayout(m_shapeOptions);
+    rows->setContentsMargins(6, 6, 6, 6);
+    rows->setSpacing(4);
+    rows->setSizeConstraint(QLayout::SetFixedSize);
+    auto* top = new QHBoxLayout;
+    auto* bottom = new QHBoxLayout;
+    top->setSpacing(4);
+    bottom->setSpacing(4);
+    rows->addLayout(top);
+    rows->addLayout(bottom);
+    auto glyph = [this](const char* object, const char* icon, const QString& tip) {
+        auto* l = new QLabel(m_shapeOptions);
+        l->setObjectName(object);
+        l->setPixmap(Icons::pixmap(QString::fromLatin1(icon), Pal::textDim, 16));
+        l->setFixedSize(18, kH);
+        l->setAlignment(Qt::AlignCenter);
+        l->setToolTip(tip);
+        return l;
+    };
+    auto button = [this](const char* name, const QString& tip) {
+        auto* b = new QPushButton(m_shapeOptions);
+        b->setObjectName(name);
+        b->setFixedSize(kH, kH);
+        b->setToolTip(tip);
+        b->setAccessibleName(tip);
+        b->setIconSize(QSize(16, 16));
+        return b;
+    };
+    auto percent = [this](const char* name, const QString& tip, const QString& accessible) {
+        auto* sp = new QSpinBox(m_shapeOptions);
+        sp->setObjectName(name);
+        sp->setRange(0, 100);
+        sp->setSuffix(" %");
+        sp->setAlignment(Qt::AlignCenter);
+        sp->setFixedSize(66, kH);
+        sp->setToolTip(tip);
+        sp->setAccessibleName(accessible);
+        sp->setKeyboardTracking(false);
+        return sp;
+    };
+    auto* thickness = new QDoubleSpinBox(m_shapeOptions);
+    thickness->setObjectName("ShapeThickness");
+    thickness->setRange(0, 200);
+    thickness->setDecimals(1);
+    thickness->setSuffix(" px");
+    thickness->setAlignment(Qt::AlignCenter);
+    thickness->setKeyboardTracking(false);
+    thickness->setFixedSize(78, kH);
+    thickness->setToolTip(L("Line thickness in media pixels (0: fill only)", "선 두께, 미디어 픽셀 단위 (0: 채우기만)"));
+    thickness->setAccessibleName(L("Line thickness (px)", "선 두께 (px)"));
+    auto* color = button("ShapeColor", L("Line Color", "선 색"));
+    auto* opacity = percent("ShapeOpacity", L("Opacity: 0% transparent, 100% opaque", "불투명도: 0% 투명, 100% 불투명"),
+                            L("Opacity (%)", "불투명도 (%)"));
+    top->addWidget(glyph("ShapeThicknessLabel", "width", thickness->toolTip()));
+    top->addWidget(thickness);
+    top->addWidget(color);
+    top->addWidget(glyph("ShapeOpacityLabel", "blend", opacity->toolTip()));
+    top->addWidget(opacity);
+    top->addStretch(1);
+
+    auto* fill = new QCheckBox(m_shapeOptions);
+    fill->setObjectName("ShapeFill");
+    fill->setIcon(Icons::icon("background-color"));
+    fill->setIconSize(QSize(16, 16));
+    fill->setFixedHeight(kH);
+    fill->setToolTip(L("Fill", "채우기"));
+    fill->setAccessibleName(fill->toolTip());
+    auto* fillColor = button("ShapeFillColor", L("Fill Color", "채우기 색"));
+    auto* fillOpacity = percent("ShapeFillOpacity", L("Fill opacity: 0% transparent, 100% opaque", "채우기 불투명도: 0% 투명, 100% 불투명"),
+                                L("Fill opacity (%)", "채우기 불투명도 (%)"));
+    auto* radius = new QSpinBox(m_shapeOptions);
+    radius->setObjectName("ShapeRadius");
+    radius->setRange(0, 1000);
+    radius->setSuffix(" px");
+    radius->setAlignment(Qt::AlignCenter);
+    radius->setFixedSize(76, kH);
+    radius->setKeyboardTracking(false);
+    radius->setToolTip(L("Corner radius in media pixels (0: square corners)", "모서리 반경, 미디어 픽셀 단위 (0: 직각)"));
+    radius->setAccessibleName(L("Corner radius (px)", "모서리 반경 (px)"));
+    auto* cornerLabel = glyph("ShapeRadiusLabel", "aspect-square", radius->toolTip());
+    cornerLabel->setPixmap(cornerRadiusGlyph(Pal::textDim));
+    auto* done = button("ShapeDone", L("Apply", "적용"));
+    done->setIcon(QIcon(Icons::pixmap(QStringLiteral("check"), Pal::window, 16)));
+    auto* cancel = button("ShapeCancel", L("Cancel", "취소"));
+    cancel->setIcon(Icons::icon("close"));
+    bottom->addWidget(fill);
+    bottom->addWidget(fillColor);
+    bottom->addWidget(glyph("ShapeFillOpacityLabel", "blend", fillOpacity->toolTip()));
+    bottom->addWidget(fillOpacity);
+    bottom->addWidget(cornerLabel);
+    bottom->addWidget(radius);
+    bottom->addStretch(1);
+    bottom->addWidget(done);
+    bottom->addWidget(cancel);
+
+    connect(thickness, &QDoubleSpinBox::valueChanged, this, [this](double v) { m_shapeAnn.size = v; shapeChanged(); });
+    connect(opacity, &QSpinBox::valueChanged, this, [this](int v) { m_shapeAnn.opacity = v / 100.0; shapeChanged(); });
+    auto enableFill = [this] {
+        if (m_shapeAnn.bgColor.isEmpty()) {
+            // First fill: the line colour, see-through so the picture stays readable.
+            m_shapeAnn.bgColor = m_shapeAnn.color.name();
+            m_shapeAnn.bgOpacity = 0.35;
+        }
+        m_shapeAnn.useBg = true;
+    };
+    connect(fill, &QCheckBox::toggled, this, [this, enableFill](bool on) {
+        if (on) enableFill();
+        else m_shapeAnn.useBg = false;
+        shapeChanged();
+    });
+    connect(fillOpacity, &QSpinBox::valueChanged, this, [this, enableFill](int v) {
+        enableFill();
+        m_shapeAnn.bgOpacity = std::clamp(v / 100.0, 0.0, 1.0);
+        shapeChanged();
+    });
+    connect(radius, &QSpinBox::valueChanged, this, [this](int v) {
+        m_shapeAnn.bgRadius = std::max(0, v) / std::max(1e-6, std::abs(m_shapeAnn.scale));
+        shapeChanged();
+    });
+    auto chooseColor = [this, enableFill](bool forFill) {
+        const QColor initial = forFill ? QColor::fromString(m_shapeAnn.bgColor.isEmpty() ? m_shapeAnn.color.name() : m_shapeAnn.bgColor)
+                                       : m_shapeAnn.color;
+        const QColor chosen = pickColor(this, initial, forFill ? L("Fill Color", "채우기 색") : L("Line Color", "선 색"));
+        if (!chosen.isValid() || !isEditingShape()) return;
+        if (forFill) {
+            enableFill();
+            m_shapeAnn.bgColor = chosen.name();
+        } else {
+            m_shapeAnn.color = chosen;
+        }
+        shapeChanged();
+    };
+    connect(color, &QPushButton::clicked, this, [chooseColor] { chooseColor(false); });
+    connect(fillColor, &QPushButton::clicked, this, [chooseColor] { chooseColor(true); });
+    connect(done, &QPushButton::clicked, this, [this] { finishShapeEdit(true); });
+    connect(cancel, &QPushButton::clicked, this, [this] { finishShapeEdit(false); });
+    for (QWidget* w : m_shapeOptions->findChildren<QWidget*>()) w->installEventFilter(this);
+    m_shapeOptions->hide();
+}
+
+void Viewport::syncShapeOptions()
+{
+    if (!m_shapeOptions) return;
+    const Annotation& a = m_shapeAnn;
+    const bool area = a.type == "rect" || a.type == "circle";
+    const bool rect = a.type == "rect";
+    const auto widgets = m_shapeOptions->findChildren<QWidget*>();
+    for (QWidget* w : widgets) w->blockSignals(true);
+    auto* o = m_shapeOptions;
+    o->findChild<QDoubleSpinBox*>("ShapeThickness")->setValue(a.size);
+    o->findChild<QSpinBox*>("ShapeOpacity")->setValue(qRound(a.opacity * 100));
+    o->findChild<QPushButton*>("ShapeColor")->setIcon(colorChipIcon(a.color, true));
+    o->findChild<QCheckBox*>("ShapeFill")->setChecked(a.useBg);
+    QColor fill = QColor::fromString(a.bgColor);
+    if (!fill.isValid()) fill = a.color;
+    o->findChild<QPushButton*>("ShapeFillColor")->setIcon(colorChipIcon(fill, a.useBg));
+    auto* fillOpacity = o->findChild<QSpinBox*>("ShapeFillOpacity");
+    fillOpacity->setValue(qRound(std::clamp(a.bgOpacity, 0.0, 1.0) * 100));
+    fillOpacity->setEnabled(a.useBg);
+    o->findChild<QSpinBox*>("ShapeRadius")->setValue(qRound(std::max(0.0, a.bgRadius) * std::abs(a.scale)));
+    for (const char* name : { "ShapeFill", "ShapeFillColor", "ShapeFillOpacity", "ShapeFillOpacityLabel" })
+        o->findChild<QWidget*>(name)->setVisible(area);
+    for (const char* name : { "ShapeRadius", "ShapeRadiusLabel" }) o->findChild<QWidget*>(name)->setVisible(rect);
+    for (QWidget* w : widgets) w->blockSignals(false);
+}
+
+void Viewport::positionShapeOptions()
+{
+    if (!m_shapeOptions || !isEditingShape()) return;
+    m_shapeOptions->adjustSize();
+    const QSize sz = m_shapeOptions->size();
+    const QRectF r = annoXf().map(AnnotationPainter::outline(m_shapeAnn, QSizeF(annoMedia()))).boundingRect();
+    // Above the shape and its rotate handle; below it when there is no room at the top.
+    int y = int(r.top() - kRotateOffset - 10) - sz.height();
+    if (y < 0) y = int(r.bottom()) + 10;
+    y = std::clamp(y, 0, std::max(0, height() - sz.height()));
+    const int x = std::clamp(int(r.left()), 0, std::max(0, width() - sz.width()));
+    if (m_shapeOptions->pos() != QPoint(x, y)) m_shapeOptions->move(x, y);
+}
+
 void Viewport::commitEdits()
 {
     finishTextEdit(true);
+    finishShapeEdit(true);
     switch (m_drag) {
     case Drag::Draw: {
         m_drag = Drag::None;
         m_tabletStroke = false;
         if (m_draft) {
-            const Annotation a = *m_draft;
+            const Annotation a = shapedDraft();
             m_draft.reset();
             const QRectF box = AnnotationPainter::boundingBox(a, QSizeF(annoMedia()));
             if (a.type == "stroke" || box.width() > 12 || box.height() > 12) emit annotationCreated(a);
         }
         break;
     }
-    case Drag::Erase: case Drag::Move: case Drag::Scale: case Drag::Rotate: case Drag::TrackMove: {
+    case Drag::Erase: case Drag::Move: case Drag::Scale: case Drag::Rotate: case Drag::Radius: case Drag::TrackMove: {
         const QPointF pos = m_hover.x() >= 0 ? m_hover : m_lastMouse;
         QMouseEvent release(QEvent::MouseButtonRelease, pos, mapToGlobal(pos.toPoint()),
                             Qt::LeftButton, Qt::NoButton, QApplication::keyboardModifiers());
@@ -1653,6 +2683,14 @@ void Viewport::editText(const QString& id)
 bool Viewport::eventFilter(QObject* obj, QEvent* e)
 {
     auto* widget = qobject_cast<QWidget*>(obj);
+    if (m_shapeOptions && widget && m_shapeOptions->isAncestorOf(widget)) {
+        if (e->type() == QEvent::KeyPress) {
+            const int key = static_cast<QKeyEvent*>(e)->key();
+            if (key == Qt::Key_Escape) { finishShapeEdit(false); return true; }
+            if (key == Qt::Key_Return || key == Qt::Key_Enter) { finishShapeEdit(true); return true; }
+        }
+        if (e->type() == QEvent::ShortcutOverride) e->accept();
+    }
     if (m_textOptions && widget && m_textOptions->isAncestorOf(widget)) {
         if (e->type() == QEvent::FocusOut) QTimer::singleShot(0, this, &Viewport::checkTextFocus);
         if (e->type() == QEvent::KeyPress && static_cast<QKeyEvent*>(e)->key() == Qt::Key_Escape) {
@@ -1684,10 +2722,17 @@ bool Viewport::eventFilter(QObject* obj, QEvent* e)
 
 // ================================================================== mouse
 
-void Viewport::updateDraft(const QPointF& mediaPt, Qt::KeyboardModifiers mods)
+Annotation Viewport::shapedDraft() const
+{
+    Annotation a = *m_draft;
+    if (a.type == "stroke" && !m_straightStroke) PenShaping::applyTaper(a, QSizeF(annoMedia()), m_pen);
+    return a;
+}
+
+void Viewport::updateDraft(const QPointF& mediaPt, Qt::KeyboardModifiers mods, bool finish)
 {
     if (!m_draft) return;
-    const QPointF n = toNormalized(mediaPt);
+    QPointF n = toNormalized(mediaPt);
     const QPointF s = toNormalized(m_draftStart);
     Annotation& a = *m_draft;
     if (a.type == "stroke") {
@@ -1696,6 +2741,12 @@ void Viewport::updateDraft(const QPointF& mediaPt, Qt::KeyboardModifiers mods)
             a.points = {s, n};
             if (!a.pressures.isEmpty()) a.pressures = {a.pressures.first(), a.pressures.last()};
             return;
+        }
+        // Stabilizer: the ink trails the cursor on a string of fixed screen length; on release
+        // the line is finished to where the pen was lifted.
+        if (!finish && m_pen.stabilizer > 0) {
+            m_stabInk = PenShaping::stabilize(m_stabInk, mediaPt, PenShaping::stringLengthPx(m_pen.stabilizer) / std::max(1e-6, annoScale()));
+            n = toNormalized(m_stabInk);
         }
         const QPointF last = a.points.isEmpty() ? QPointF(-1, -1) : a.points.last();
         const QPointF d((n.x() - last.x()) * annoMedia().width(), (n.y() - last.y()) * annoMedia().height());
@@ -1709,10 +2760,21 @@ void Viewport::updateDraft(const QPointF& mediaPt, Qt::KeyboardModifiers mods)
         a.w = std::abs(n.x() - s.x());
         a.h = std::abs(n.y() - s.y());
     } else if (a.type == "circle") {
+        // A perfect circle: one radius on both axes, compared in media pixels so it stays round on
+        // screen. Shift gives a free ellipse.
+        const double rx = std::abs(n.x() - s.x()) / 2;
+        const double ry = std::abs(n.y() - s.y()) / 2;
+        const bool freeEllipse = (mods & Qt::ShiftModifier) != 0;
+        if (freeEllipse) {
+            a.rx = rx;
+            a.ry = ry;
+        } else {
+            const double radius = std::max(rx * m_media.width(), ry * m_media.height());
+            a.rx = radius / m_media.width();
+            a.ry = radius / m_media.height();
+        }
         a.cx = (s.x() + n.x()) / 2;
         a.cy = (s.y() + n.y()) / 2;
-        a.rx = std::abs(n.x() - s.x()) / 2;
-        a.ry = std::abs(n.y() - s.y()) / 2;
     }
 }
 
@@ -1726,7 +2788,20 @@ bool Viewport::nearWipe(const QPointF& pos) const
 void Viewport::mousePressEvent(QMouseEvent* e)
 {
     if (m_tabletStroke) return;
+    if (e->button() == Qt::LeftButton && m_compare != CompareMode::Off && m_drag == Drag::None) {
+        // Item #41 (9)(10): "+" of an empty pane, or a corner / edge zone adding a compare window.
+        const int hot = compareHotAt(e->position());
+        if (hot == kCompareSplit) {
+            emit compareSplitRequested();
+            return;
+        }
+        if (hot >= 0) {
+            emit compareSlotAddRequested(hot, mapToGlobal(e->position().toPoint()));
+            return;
+        }
+    }
     if (isEditingText()) finishTextEdit(true);
+    finishShapeEdit(true);
     setFocus();
     m_lastMouse = e->position();
     m_hover = e->position();
@@ -1771,6 +2846,7 @@ void Viewport::mousePressEvent(QMouseEvent* e)
         a.opacity = m_brushOpacity;
         m_straightStroke = bool(e->modifiers() & Qt::ShiftModifier);
         m_draftStart = mp;
+        m_stabInk = mp;
         switch (m_tool) {
         case Tool::Pencil:
         case Tool::Pen:
@@ -1782,6 +2858,14 @@ void Viewport::mousePressEvent(QMouseEvent* e)
         case Tool::Arrow: a.type = "arrow"; break;
         case Tool::Rect: a.type = "rect"; break;
         default: a.type = "circle"; break;
+        }
+        if (a.type == "rect" || a.type == "circle") {
+            // Item #41 (8): a new shape starts with the fill / corner radius last set in the shape editor.
+            const QSettings s;
+            a.useBg = s.value("shape/fill", false).toBool();
+            a.bgColor = s.value("shape/fillColor").toString();
+            a.bgOpacity = std::clamp(s.value("shape/fillOpacity", 1.0).toDouble(), 0.0, 1.0);
+            if (a.type == "rect") a.bgRadius = std::max(0.0, s.value("shape/radius", 0.0).toDouble());
         }
         a.x1 = a.x2 = n.x();
         a.y1 = a.y2 = n.y();
@@ -1802,6 +2886,8 @@ void Viewport::mousePressEvent(QMouseEvent* e)
         a.color = m_color;
         a.opacity = m_brushOpacity;
         a.fontSize = m_textSize;
+        a.bgRadius = QSettings().value("text/bgRadius", -1.0).toDouble();
+        if (!(a.bgRadius >= 0.0)) a.bgRadius = -1.0;
         a.x = n.x();
         a.y = n.y();
         beginTextEdit(a, true);
@@ -1830,8 +2916,10 @@ void Viewport::mousePressEvent(QMouseEvent* e)
         const QTransform xf = annoXf();
         Drag mode = Drag::None;
         m_resizeHandle = -1;
+        QPointF radiusAt;
         if (g.valid) {
             if (dist(xf.map(g.rotateHandle), e->position()) < kHandle + 2) mode = Drag::Rotate;
+            else if (radiusHandle(g, &radiusAt) && dist(xf.map(radiusAt), e->position()) < kHandle + 1) mode = Drag::Radius;
             else
                 for (int i = 0; i < 8; ++i) {
                     const QPointF c = i < 4 ? g.box[i] : (g.box[i-4] + g.box[(i-3)%4])/2;
@@ -1882,7 +2970,7 @@ void Viewport::mousePressEvent(QMouseEvent* e)
                 mode = Drag::Marquee;
             }
         }
-        if (mode == Drag::Move || mode == Drag::Scale || mode == Drag::Rotate) {
+        if (mode == Drag::Move || mode == Drag::Scale || mode == Drag::Rotate || mode == Drag::Radius) {
             m_dragOrig.clear();
             for (const Item& i : items())
                 if (m_sel.contains(i.annotation.id) && !i.annotation.locked) m_dragOrig.insert(i.annotation.id, i.annotation);
@@ -1891,6 +2979,8 @@ void Viewport::mousePressEvent(QMouseEvent* e)
                 const QPointF dx = g.box[1] - g.box[0], dy = g.box[3] - g.box[0];
                 m_scaleAxisX = dx / std::max(1e-6, std::hypot(dx.x(), dx.y()));
                 m_scaleAxisY = dy / std::max(1e-6, std::hypot(dy.x(), dy.y()));
+                m_anchorHandle = oppositeHandle(m_resizeHandle);
+                m_scaleAnchor = m_anchorHandle >= 0 ? handlePoint(g.box, m_anchorHandle) : g.center;
             }
             if (mode != Drag::Move && !g.valid) mode = Drag::None;
         }
@@ -1941,6 +3031,7 @@ void Viewport::mouseMoveEvent(QMouseEvent* e)
     case Drag::Move:
     case Drag::Scale:
     case Drag::Rotate:
+    case Drag::Radius:
         applyDrag(mp, e->modifiers());
         update();
         return;
@@ -1957,6 +3048,20 @@ void Viewport::mouseMoveEvent(QMouseEvent* e)
     case Drag::None: break;
     }
     m_lastMouse = pos;
+    {
+        // Item #41 (9)(10): a "+" cursor over an empty compare pane and the corner / edge zones.
+        const int hot = compareHotAt(pos);
+        if (hot != m_compareHot) {
+            const bool was = m_compareHot >= 0;
+            m_compareHot = hot;
+            if (hot < 0 && was) setCursor(m_tool == Tool::Select ? Qt::ArrowCursor : m_tool == Tool::Text ? Qt::IBeamCursor : Qt::CrossCursor);
+            update();
+        }
+        if (hot >= 0) {
+            setCursor(plusCursor());
+            return;
+        }
+    }
     if (nearWipe(pos))
         setCursor(Qt::SplitHCursor);
     else if (m_tool == Tool::Select)
@@ -2001,17 +3106,22 @@ void Viewport::mouseReleaseEvent(QMouseEvent* e)
         break;
     case Drag::Draw:
         if (m_draft) {
-            updateDraft(mp, e->modifiers());
-            Annotation a = *m_draft;
+            updateDraft(mp, e->modifiers(), true);
+            Annotation a = shapedDraft();
             m_draft.reset();
             const QRectF box = AnnotationPainter::boundingBox(a, QSizeF(annoMedia()));
             const bool meaningful = a.type == "stroke" || box.width() > 12 || box.height() > 12;
-            if (meaningful) emit annotationCreated(a);
+            if (meaningful) {
+                emit annotationCreated(a);
+                // Item #41 (8): a new shape opens its editor, like a new text does.
+                if (a.type != "stroke") editShape(a.id);
+            }
         }
         break;
     case Drag::Move:
     case Drag::Scale:
     case Drag::Rotate:
+    case Drag::Radius:
         if (m_dragChanged) {
             QVector<Annotation> changed;
             for (auto it = m_dragOrig.constBegin(); it != m_dragOrig.constEnd(); ++it)
@@ -2048,6 +3158,9 @@ void Viewport::mouseDoubleClickEvent(QMouseEvent* e)
     if (Item* i = hit.isEmpty() ? nullptr : findItem(hit); i && i->annotation.type == "text") {
         m_drag = Drag::None;
         beginTextEdit(i->annotation, false);
+    } else if (i && m_tool == Tool::Select) {
+        m_drag = Drag::None;
+        editShape(i->annotation.id);  // rectangles, ellipses, lines and arrows (Item #41 (8))
     }
 }
 
@@ -2074,7 +3187,7 @@ void Viewport::cancelTouchAction()
 {
     m_longPress->stop();
     // Undo what the first finger started before it turned into a gesture.
-    if (m_drag == Drag::Move || m_drag == Drag::Scale || m_drag == Drag::Rotate)
+    if (m_drag == Drag::Move || m_drag == Drag::Scale || m_drag == Drag::Rotate || m_drag == Drag::Radius)
         for (auto it = m_dragOrig.begin(); it != m_dragOrig.end(); ++it)
             if (Item* item = findItem(it.key())) item->annotation = it.value();
     if (m_drag == Drag::Erase) emit eraseEnd();
@@ -2187,7 +3300,7 @@ void Viewport::tabletEvent(QTabletEvent* e)
     const QPointF pos = e->position();
     if (e->type() == QEvent::TabletPress) pickSide(pos);
     const QPointF mp = widgetToAnno(pos);
-    const float pressure = float(std::clamp(e->pressure(), 0.0, 1.0));
+    const float pressure = PenShaping::shapePressure(float(std::clamp(e->pressure(), 0.0, 1.0)), m_pen);
     m_hover = pos;
     switch (e->type()) {
     case QEvent::TabletPress: {
@@ -2197,6 +3310,7 @@ void Viewport::tabletEvent(QTabletEvent* e)
         }
         emit editStarted();
         if (isEditingText()) finishTextEdit(true);
+        finishShapeEdit(true);
         setFocus();
         Annotation a;
         a.id = Annotation::newId();
@@ -2209,6 +3323,7 @@ void Viewport::tabletEvent(QTabletEvent* e)
         a.pressures = { pressure };
         m_straightStroke = bool(e->modifiers() & Qt::ShiftModifier);
         m_draftStart = mp;
+        m_stabInk = mp;
         m_draft = a;
         m_drag = Drag::Draw;
         m_tabletStroke = true;
@@ -2218,7 +3333,11 @@ void Viewport::tabletEvent(QTabletEvent* e)
     case QEvent::TabletMove:
         if (m_drag == Drag::Draw && m_tabletStroke && m_draft) {
             m_straightStroke = m_straightStroke || bool(e->modifiers() & Qt::ShiftModifier);
-            const QPointF n = toNormalized(mp);
+            QPointF n = toNormalized(mp);
+            if (m_pen.stabilizer > 0 && !m_straightStroke) {
+                m_stabInk = PenShaping::stabilize(m_stabInk, mp, PenShaping::stringLengthPx(m_pen.stabilizer) / std::max(1e-6, annoScale()));
+                n = toNormalized(m_stabInk);
+            }
             if (m_straightStroke) {
                 m_draft->points = {toNormalized(m_draftStart), n};
                 m_draft->pressures = {m_draft->pressures.first(), pressure};
@@ -2238,10 +3357,19 @@ void Viewport::tabletEvent(QTabletEvent* e)
     case QEvent::TabletRelease:
         if (m_drag == Drag::Draw && m_tabletStroke && m_draft) {
             if (m_straightStroke || (e->modifiers() & Qt::ShiftModifier)) {
+                m_straightStroke = true;
                 m_draft->points = {toNormalized(m_draftStart), toNormalized(mp)};
                 m_draft->pressures = {m_draft->pressures.first(), m_draft->pressures.last()};
+            } else if (m_pen.stabilizer > 0) {
+                // Finish the stabilized line where the pen was lifted.
+                const QPointF n = toNormalized(mp);
+                const QPointF last = m_draft->points.last();
+                if (std::hypot((n.x() - last.x()) * annoMedia().width(), (n.y() - last.y()) * annoMedia().height()) >= 0.6) {
+                    m_draft->points.append(n);
+                    m_draft->pressures.append(m_draft->pressures.last());
+                }
             }
-            Annotation a = *m_draft;
+            Annotation a = shapedDraft();
             m_draft.reset();
             m_drag = Drag::None;
             m_tabletStroke = false;
@@ -2258,6 +3386,7 @@ void Viewport::contextMenuEvent(QContextMenuEvent* e)
 {
     if (m_drag != Drag::None || !m_a.frame) return;
     if (isEditingText()) finishTextEdit(true);
+    finishShapeEdit(true);
     const QPointF pos = e->pos();
     pickSide(pos);
     QString track = m_showTracks ? hitTrack(pos) : QString();
@@ -2292,6 +3421,10 @@ void Viewport::wheelEvent(QWheelEvent* e)
 
 void Viewport::keyPressEvent(QKeyEvent* e)
 {
+    if (isEditingShape() && (e->key() == Qt::Key_Escape || e->key() == Qt::Key_Return || e->key() == Qt::Key_Enter)) {
+        finishShapeEdit(e->key() != Qt::Key_Escape);
+        return;
+    }
     if (e->key() == Qt::Key_Escape) {
         m_draft.reset();
         clearSelection();
@@ -2314,8 +3447,66 @@ void Viewport::dropEvent(QDropEvent* e)
     if (!paths.isEmpty()) { e->acceptProposedAction(); emit filesDropped(paths); }
 }
 
+QRectF Viewport::compareSlotWidgetRect(int slot) const
+{
+    const QTransform xf = mediaToWidget();
+    const QSizeF cell(m_media);
+    switch (m_compare) {
+    case CompareMode::Off: return slot == 0 ? xf.mapRect(QRectF(QPointF(0, 0), cell)) : QRectF();
+    case CompareMode::Grid:
+        return xf.mapRect(QRectF(QPointF(slot % 2 ? cell.width() : 0, slot / 2 ? cell.height() : 0), cell));
+    case CompareMode::SideBySide:
+    case CompareMode::TopBottom:
+        if (slot > 1) return {};
+        return xf.mapRect(slot == 0 ? QRectF(QPointF(0, 0), cell) : compareRect());
+    case CompareMode::Wipe:
+        if (slot == 1) return xf.mapRect(QRectF(QPointF(cell.width() * m_wipe, 0), QPointF(cell.width(), cell.height())));
+        return slot == 0 ? xf.mapRect(QRectF(QPointF(0, 0), cell)) : QRectF();
+    case CompareMode::Blend: return slot <= 1 ? xf.mapRect(QRectF(QPointF(0, 0), cell)) : QRectF();
+    }
+    return {};
+}
+
+bool Viewport::compareSlotEmpty(int slot) const
+{
+    if (m_compare == CompareMode::Off) return false;
+    switch (slot) {
+    case 0: return !m_a.frame;
+    case 1: return !m_b.frame && (m_a.frame || m_compare != CompareMode::Blend);
+    case 2: case 3: return m_compare == CompareMode::Grid && !m_extra[slot - 2].frame;
+    }
+    return false;
+}
+
+int Viewport::compareHotAt(const QPointF& pos) const
+{
+    if (m_compare == CompareMode::Off) return -1;
+    const bool wholeCell = m_compare == CompareMode::SideBySide || m_compare == CompareMode::TopBottom || m_compare == CompareMode::Grid;
+    for (int slot = 0; slot < 4; ++slot) {
+        if (!compareSlotEmpty(slot)) continue;
+        const QRectF cell = compareSlotWidgetRect(slot);
+        if (cell.isEmpty()) continue;
+        if (wholeCell ? cell.adjusted(8, 8, -8, -8).contains(pos) : dist(cell.center(), pos) <= 30) return slot;
+    }
+    // Blender-like: the corners of the viewer and the outer right / bottom edges of the layout add
+    // one more compare window (the 2 x 2 grid), while it still has room for one.
+    if (m_compare == CompareMode::Grid) return -1;
+    const QRectF all = mediaToWidget().mapRect(QRectF(QPointF(0, 0), virtualSize()));
+    constexpr double corner = 28, band = 7;
+    const QRectF w(rect());
+    for (const QPointF& c : { w.topLeft(), w.topRight(), w.bottomLeft(), w.bottomRight() })
+        if (std::abs(pos.x() - c.x()) < corner && std::abs(pos.y() - c.y()) < corner) return kCompareSplit;
+    if (std::abs(pos.x() - all.right()) < band && pos.y() > all.top() && pos.y() < all.bottom()) return kCompareSplit;
+    if (std::abs(pos.y() - all.bottom()) < band && pos.x() > all.left() && pos.x() < all.right()) return kCompareSplit;
+    return -1;
+}
+
 void Viewport::leaveEvent(QEvent*)
 {
+    if (m_compareHot >= 0) {
+        m_compareHot = -1;
+        setCursor(m_tool == Tool::Select ? Qt::ArrowCursor : m_tool == Tool::Text ? Qt::IBeamCursor : Qt::CrossCursor);
+    }
     m_hover = { -1, -1 };
     update();
 }

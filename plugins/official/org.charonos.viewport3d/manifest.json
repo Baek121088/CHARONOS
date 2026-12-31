@@ -1,0 +1,9 @@
+{
+  "id": "org.charonos.viewport3d",
+  "name": "3D Viewport",
+  "version": "1.0.0",
+  "api_version": 1,
+  "host_min_version": "1.2.7",
+  "entry_point": "viewport3d_plugin:activate",
+  "permissions": ["official", "ui:viewport3d", "media:3d"]
+}

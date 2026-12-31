@@ -20,7 +20,10 @@ FrameExportDialog::FrameExportDialog(const QImage& frame, const Source& source, 
     setMinimumWidth(450);
     QSettings s;
     auto* layout = new QVBoxLayout(this);
-    auto* clip = new QLabel(L("Clip: %1 · Frame %2", "클립: %1 · 프레임 %2").arg(source.displayName()).arg(localFrame));
+    auto* clip = new QLabel;
+    const QString clipName = QFontMetrics(clip->font()).elidedText(source.displayName(), Qt::ElideMiddle, 280);
+    clip->setText(L("Clip: %1 · Frame %2", "클립: %1 · 프레임 %2").arg(clipName).arg(localFrame));
+    clip->setWordWrap(true);
     clip->setWordWrap(true); layout->addWidget(clip);
     auto* form = new QFormLayout;
     m_format = new QComboBox; m_format->setObjectName("FrameFormat");
@@ -33,11 +36,18 @@ FrameExportDialog::FrameExportDialog(const QImage& frame, const Source& source, 
     m_background->addItems({L("Black", "검정"), L("White", "흰색"), L("Transparent", "투명")});
     m_background->setCurrentIndex(std::clamp(s.value("still/background", 0).toInt(), 0, 2));
     m_quality = new QSpinBox; m_quality->setRange(1, 100); m_quality->setValue(s.value("still/quality", 95).toInt());
-    form->addRow(L("Format", "파일 형식"), m_format);
-    form->addRow(L("Scale", "출력 배율"), m_scale);
-    form->addRow(L("Outside padding", "바깥 여백"), m_padding);
-    form->addRow(L("Background", "배경"), m_background);
-    form->addRow(L("JPEG quality", "JPEG 품질"), m_quality);
+    auto key = [](const QString& text) {
+        auto* label = new QLabel(text);
+        label->setObjectName("FormKey");
+        return label;
+    };
+    form->setHorizontalSpacing(14);
+    form->setVerticalSpacing(10);
+    form->addRow(key(L("Format", "파일 형식")), m_format);
+    form->addRow(key(L("Scale", "출력 배율")), m_scale);
+    form->addRow(key(L("Outside padding", "바깥 여백")), m_padding);
+    form->addRow(key(L("Background", "배경")), m_background);
+    form->addRow(key(L("JPEG quality", "JPEG 품질")), m_quality);
     layout->addLayout(form);
     auto check = [&](QCheckBox*& box, const QString& text, const char* key, bool value) {
         box = new QCheckBox(text); box->setChecked(s.value(key, value).toBool()); layout->addWidget(box);

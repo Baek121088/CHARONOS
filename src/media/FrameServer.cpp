@@ -82,7 +82,10 @@ bool FrameServer::pickLocked(int64_t& out)
     if (count <= 0) return false;
 
     auto usable = [&](int64_t i) {
-        return i >= 0 && i < count && !m_inFlight.count(i) && !m_failed.count(i) && !m_cache->contains(m_keyBase + i);
+        if (i < 0 || i >= count || m_inFlight.count(i) || m_cache->contains(m_keyBase + i)) return false;
+        const auto it = m_failed.find(i);
+        if (it == m_failed.end()) return true;
+        return it->second.attempts < 3 && std::chrono::steady_clock::now() >= it->second.nextTry;
     };
     if (m_fill && m_want >= 0 && usable(m_want)) {
         out = m_want;
@@ -158,7 +161,12 @@ void FrameServer::workerLoop()
             std::unique_lock lock(m_mutex);
             // After a quiet spell the decoder gives its buffers back (a project keeps every source
             // open; only the ones in use need a live codec). The next request reopens it.
-            if (!m_cv.wait_for(lock, std::chrono::seconds(kIdleReleaseSeconds), [&] { return m_stop || pickLocked(index); })) {
+            auto wake = std::chrono::steady_clock::now() + std::chrono::seconds(kIdleReleaseSeconds);
+            const auto now = std::chrono::steady_clock::now();
+            for (const auto& [frame, failed] : m_failed)
+                if (failed.attempts < 3 && failed.nextTry < wake) wake = failed.nextTry;
+            if (wake <= now) wake = now + std::chrono::milliseconds(10);
+            if (!m_cv.wait_until(lock, wake, [&] { return m_stop || pickLocked(index); })) {
                 if (m_workers.size() == 1 && m_inFlight.empty() && !m_released) {
                     m_released = true;
                     lock.unlock();
@@ -173,7 +181,12 @@ void FrameServer::workerLoop()
 
         // Frames decoded on the way to `index` (after a seek, the rest of the GOP) are cached when they
         // are near it, so stepping backwards or scrubbing nearby doesn't decode the GOP again.
-        const int64_t window = std::min<int64_t>(std::max<int64_t>(48, int64_t(m_info.fps * 2)),
+        double fps;
+        {
+            std::lock_guard lock(m_mutex);
+            fps = m_info.fps;
+        }
+        const int64_t window = std::min<int64_t>(std::max<int64_t>(48, int64_t(fps * 2)),
             std::max<int64_t>(0, m_cache->budget() / std::max<qint64>(1, m_frameBytes) / 3 - 1));
         FrameSink sink;
         sink.wants = [&](int64_t i) {
@@ -204,16 +217,38 @@ void FrameServer::workerLoop()
         } else if (error.isEmpty()) {
             error = QStringLiteral("Decode failed");
         }
+        bool permanent = false;
+        int w = 0, h = 0;
         {
             std::lock_guard lock(m_mutex);
             m_inFlight.erase(index);
-            if (!ok) m_failed.insert(index);
+            if (!ok) {
+                FailedFrame& failed = m_failed[index];
+                ++failed.attempts;
+                if (failed.attempts < 3) {
+                    static const int backoffMs[] = { 250, 1000 };
+                    failed.nextTry = std::chrono::steady_clock::now()
+                                     + std::chrono::milliseconds(backoffMs[std::min(failed.attempts, 2) - 1]);
+                }
+                permanent = failed.attempts >= 3;
+                w = m_info.width;
+                h = m_info.height;
+            }
         }
         m_cv.notify_all();
 
-        if (ok)
+        if (ok) {
             emit frameReady(index);
-        else
+            continue;
+        }
+        // After the bounded retries, cache a black placeholder so the play loop (which waits for
+        // isCached) advances instead of stalling forever. Report the failure once.
+        if (permanent) {
+            QImage black(std::max(1, w), std::max(1, h), QImage::Format_RGB32);
+            black.fill(Qt::black);
+            m_cache->insert(m_keyBase + index, VideoFrame::share(std::move(black)));
+            emit frameReady(index);
             emit decodeFailed(index, error);
+        }
     }
 }

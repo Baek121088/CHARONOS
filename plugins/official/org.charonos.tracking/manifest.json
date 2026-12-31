@@ -1,0 +1,9 @@
+{
+  "id": "org.charonos.tracking",
+  "name": "Tracking",
+  "version": "1.0.0",
+  "api_version": 1,
+  "host_min_version": "1.2.7",
+  "entry_point": "tracking_plugin:activate",
+  "permissions": ["official", "ui:tracking", "tracking:edit"]
+}

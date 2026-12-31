@@ -1,5 +1,7 @@
 #include "VideoDownloaderDialog.h"
 
+#include "app/SecurityHelpers.h"
+#include "Icons.h"
 #include "Lang.h"
 #include "platform/Platform.h"
 
@@ -30,6 +32,7 @@
 #include <QSettings>
 #include <QUrl>
 #include <QUuid>
+#include <QToolButton>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -37,22 +40,34 @@
 #include <numeric>
 
 namespace {
-QLabel* sectionTitle(const QString& text)
+constexpr qint64 kMaxThumbnailBytes = SecurityHelpers::kMaxUntrustedImageBytes;
+
+QWidget* sectionTitle(const QString& text, const QString& icon = QString())
 {
-    auto* label = new QLabel(text.toUpper());
+    auto* label = new QLabel(text);
     label->setObjectName("SectionTitle");
-    return label;
+    if (icon.isEmpty()) return label;
+    auto* row = new QWidget;
+    auto* h = new QHBoxLayout(row);
+    h->setContentsMargins(0, 0, 0, 0);
+    h->setSpacing(8);
+    auto* ico = new QLabel;
+    ico->setPixmap(Icons::icon(icon).pixmap(16, 16));
+    h->addWidget(ico);
+    h->addWidget(label);
+    h->addStretch(1);
+    return row;
 }
 
-QWidget* section(const QString& title, QWidget* body)
+QWidget* section(const QString& title, QWidget* body, const QString& icon = QString())
 {
     auto* box = new QWidget;
     box->setObjectName("Section");
     box->setAttribute(Qt::WA_StyledBackground);
     auto* layout = new QVBoxLayout(box);
-    layout->setContentsMargins(14, 10, 14, 12);
+    layout->setContentsMargins(16, 12, 16, 12);
     layout->setSpacing(8);
-    layout->addWidget(sectionTitle(title));
+    layout->addWidget(sectionTitle(title, icon));
     layout->addWidget(body);
     return box;
 }
@@ -61,7 +76,7 @@ QLabel* formLabel(const QString& text)
 {
     auto* label = new QLabel(text);
     label->setObjectName("FormKey");
-    label->setFixedWidth(104);
+    label->setFixedWidth(120);
     return label;
 }
 
@@ -89,6 +104,7 @@ VideoDownloaderDialog::VideoDownloaderDialog(QWidget* parent)
     m_url->setObjectName("DownloaderUrl");
     m_url->setPlaceholderText(L("YouTube, bilibili, or another yt-dlp link", "YouTube, bilibili 또는 yt-dlp 지원 링크"));
     m_url->setFixedHeight(34);
+    m_url->addAction(Icons::icon("link"), QLineEdit::LeadingPosition);
 
     auto* urlBody = new QWidget;
     auto* urlLayout = new QFormLayout(urlBody);
@@ -96,7 +112,24 @@ VideoDownloaderDialog::VideoDownloaderDialog(QWidget* parent)
     urlLayout->setHorizontalSpacing(10);
     urlLayout->setVerticalSpacing(8);
     urlLayout->setFieldGrowthPolicy(QFormLayout::ExpandingFieldsGrow);
-    urlLayout->addRow(formLabel(L("Video link", "영상 링크")), m_url);
+    auto* urlRow = new QWidget;
+    auto* urlRowLayout = new QHBoxLayout(urlRow);
+    urlRowLayout->setContentsMargins(0, 0, 0, 0);
+    urlRowLayout->setSpacing(6);
+    urlRowLayout->addWidget(m_url, 1);
+    auto* refresh = new QToolButton;
+    refresh->setObjectName("RefreshInfo");
+    refresh->setIcon(Icons::icon("refresh"));
+    refresh->setIconSize(QSize(16, 16));
+    refresh->setToolTip(L("Refresh video information", "영상 정보 새로고침"));
+    refresh->setFixedSize(34, 34);
+    urlRowLayout->addWidget(refresh);
+    urlLayout->addRow(formLabel(L("Video link", "영상 링크")), urlRow);
+    connect(refresh, &QPushButton::clicked, this, [this] {
+        if (m_url->text().trimmed().isEmpty()) return;
+        m_infoDebounce.stop();
+        lookupVideoInfo();
+    });
     auto* urlSection = section(L("Video", "비디오"), urlBody);
 
     m_thumbnail = new QLabel(L("No preview", "미리보기 없음"));
@@ -104,6 +137,7 @@ VideoDownloaderDialog::VideoDownloaderDialog(QWidget* parent)
     m_thumbnail->setAlignment(Qt::AlignCenter);
     m_thumbnail->setMinimumSize(260, 146);
     m_thumbnail->setMaximumHeight(190);
+    m_thumbnail->setPixmap(Icons::icon("thumbnail").pixmap(32, 32));
     m_infoTitle = new QLabel(L("Paste a link to inspect the video", "링크를 붙여넣으면 영상 정보를 표시합니다"));
     m_infoTitle->setWordWrap(true);
     m_infoTitle->setObjectName("SectionTitle");
@@ -123,7 +157,7 @@ VideoDownloaderDialog::VideoDownloaderDialog(QWidget* parent)
     infoLayout->setSpacing(12);
     infoLayout->addWidget(m_thumbnail, 0, Qt::AlignHCenter);
     infoLayout->addWidget(infoText, 1);
-    auto* infoSection = section(L("Video info", "영상 정보"), infoBody);
+    auto* infoSection = section(L("Video info", "영상 정보"), infoBody, QStringLiteral("video-info"));
 
     m_format = new QComboBox;
     m_format->addItem(L("Video with audio (best quality)", "비디오 + 오디오 (최고 화질)"), "video-audio");
@@ -143,6 +177,7 @@ VideoDownloaderDialog::VideoDownloaderDialog(QWidget* parent)
     m_cookies = new QLineEdit;
     m_cookies->setPlaceholderText(L("Cookies.txt (optional; helps with login restricted videos)", "Cookies.txt (선택 사항, 로그인 제한 영상용)"));
     auto* cookiesBrowse = new QPushButton(L("Browse...", "찾아보기..."));
+    cookiesBrowse->setIcon(Icons::icon("folder"));
     sizeButton(cookiesBrowse);
     connect(cookiesBrowse, &QPushButton::clicked, this, [this] {
         const QString path = QFileDialog::getOpenFileName(this, L("Choose cookies file", "쿠키 파일 선택"), {}, "Cookies (*.txt);;All files (*)");
@@ -165,7 +200,7 @@ VideoDownloaderDialog::VideoDownloaderDialog(QWidget* parent)
     optionsLayout->addRow(formLabel(L("Download type", "다운로드 종류")), m_format);
     optionsLayout->addRow(formLabel(L("Resolution", "해상도")), resolutionRow);
     optionsLayout->addRow(formLabel(L("Cookies", "쿠키")), cookiesRow);
-    auto* optionsSection = section(L("Options", "옵션"), optionsBody);
+    auto* optionsSection = section(L("Options", "옵션"), optionsBody, QStringLiteral("settings"));
 
     m_folder = new QLineEdit;
     QString folder = QSettings().value("videoDownloader/dir").toString();
@@ -173,6 +208,7 @@ VideoDownloaderDialog::VideoDownloaderDialog(QWidget* parent)
     m_folder->setText(QDir::toNativeSeparators(folder));
     m_folder->setFixedHeight(34);
     auto* browse = new QPushButton(L("Browse...", "찾아보기..."));
+    browse->setIcon(Icons::icon("folder"));
     sizeButton(browse);
     connect(browse, &QPushButton::clicked, this, &VideoDownloaderDialog::browseFolder);
     auto* destination = new QWidget;
@@ -181,11 +217,13 @@ VideoDownloaderDialog::VideoDownloaderDialog(QWidget* parent)
     destRow->setSpacing(6);
     destRow->addWidget(m_folder, 1);
     destRow->addWidget(browse);
-    auto* destSection = section(L("Save to", "저장 위치"), destination);
+    auto* destSection = section(L("Save to", "저장 위치"), destination, QStringLiteral("folder"));
 
     m_status = new QLabel(L("Ready", "준비됨"));
     m_status->setObjectName("Muted");
     m_status->setWordWrap(true);
+    m_statusIcon = new QLabel;
+    m_statusIcon->setPixmap(Icons::icon("download-progress").pixmap(16, 16));
     m_progress = new QProgressBar;
     m_progress->setRange(0, 100);
     m_progress->setValue(0);
@@ -200,14 +238,21 @@ VideoDownloaderDialog::VideoDownloaderDialog(QWidget* parent)
     auto* progressLayout = new QVBoxLayout(progressBody);
     progressLayout->setContentsMargins(0, 0, 0, 0);
     progressLayout->setSpacing(8);
-    progressLayout->addWidget(m_status);
+    auto* statusRow = new QHBoxLayout;
+    statusRow->setContentsMargins(0, 0, 0, 0);
+    statusRow->setSpacing(6);
+    statusRow->addWidget(m_statusIcon);
+    statusRow->addWidget(m_status, 1);
+    progressLayout->addLayout(statusRow);
     progressLayout->addWidget(m_progress);
     progressLayout->addWidget(m_log, 1);
 
     m_cancel = new QPushButton(L("Close", "닫기"));
     sizeButton(m_cancel, 104, 34);
+    m_cancel->setIcon(Icons::icon("cancel"));
     m_download = new QPushButton(L("Download", "다운로드"));
     sizeButton(m_download, 104, 34);
+    m_download->setIcon(Icons::icon("download"));
     m_download->setObjectName("Primary");
     m_download->setDefault(true);
     connect(m_cancel, &QPushButton::clicked, this, &VideoDownloaderDialog::cancelOrClose);
@@ -239,33 +284,6 @@ VideoDownloaderDialog::VideoDownloaderDialog(QWidget* parent)
         else appendOutput(QString::fromUtf8(output));
     });
     connect(&m_process, &QProcess::finished, this, [this](int code, QProcess::ExitStatus exitStatus) {
-        const bool install = m_installing;
-        m_installing = false;
-        if (install) {
-            setBusy(false);
-            if (exitStatus != QProcess::NormalExit || code != 0 || !QFileInfo::exists(downloaderPath())) {
-                m_status->setText(L("yt-dlp could not be installed.", "yt-dlp를 설치하지 못했습니다."));
-                return;
-            }
-            m_url->setText(m_pendingUrl);
-            m_folder->setText(QDir::toNativeSeparators(m_pendingFolder));
-            startDownload();
-            return;
-        }
-
-        if (m_updating) {
-            m_updating = false;
-            if (exitStatus == QProcess::NormalExit && code == 0) {
-                m_retriedAfterUpdate = true;
-                m_log->appendPlainText(L("Updated yt-dlp. Retrying the download.", "yt-dlp를 업데이트했습니다. 다운로드를 다시 시도합니다."));
-                startDownload(true);
-            } else {
-                setBusy(false);
-                m_status->setText(L("Could not update yt-dlp. Update it manually and retry.", "yt-dlp를 업데이트하지 못했습니다. 직접 업데이트한 뒤 다시 시도하세요."));
-            }
-            return;
-        }
-
         if (m_fetchingInfo) {
             m_infoOutput += m_process.readAllStandardOutput();
             m_infoErrors += m_process.readAllStandardError();
@@ -297,20 +315,16 @@ VideoDownloaderDialog::VideoDownloaderDialog(QWidget* parent)
         }
         if (exitStatus == QProcess::NormalExit && code == 0 && QFileInfo::exists(m_outputFile)) {
             m_status->setText(L("Download complete. Adding to Sources…", "다운로드 완료. Sources에 추가하는 중…"));
+            m_statusIcon->setPixmap(Icons::icon("check").pixmap(16, 16));
             m_progress->setValue(100);
             emit downloaded(m_outputFile);
         } else {
-            if (!m_retriedAfterUpdate && QString::fromUtf8(m_processOutput).contains("Requested format is not available", Qt::CaseInsensitive) &&
-                QFileInfo(downloaderPath()).canonicalFilePath() ==
-                    QFileInfo(QDir(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation)).filePath("tools/yt-dlp.exe")).canonicalFilePath()) {
-                updateAndRetry();
-                return;
-            }
             const bool formatsUnavailable = QString::fromUtf8(m_processOutput).contains("Requested format is not available", Qt::CaseInsensitive);
             m_status->setText(formatsUnavailable
-                ? L("yt-dlp could not find a usable format. Update yt-dlp and check that the link is accessible.",
-                    "yt-dlp가 사용할 수 있는 포맷을 찾지 못했습니다. yt-dlp를 업데이트하고 링크에 접근할 수 있는지 확인하세요.")
+                ? L("yt-dlp could not find a usable format. Update it through a trusted source and check that the link is accessible.",
+                    "yt-dlp가 사용할 수 있는 포맷을 찾지 못했습니다. 신뢰하는 출처에서 업데이트하고 링크에 접근할 수 있는지 확인하세요.")
                 : L("Download failed. Check the message above.", "다운로드에 실패했습니다. 위 메시지를 확인하세요."));
+            m_statusIcon->setPixmap(Icons::icon("error").pixmap(16, 16));
         }
     });
 
@@ -340,7 +354,7 @@ VideoDownloaderDialog::VideoDownloaderDialog(QWidget* parent)
     layout->setSpacing(12);
     layout->addWidget(intro);
     layout->addLayout(columns, 1);
-    layout->addWidget(section(L("Download status", "다운로드 상태"), progressBody));
+    layout->addWidget(section(L("Download status", "다운로드 상태"), progressBody, QStringLiteral("download-progress")));
     layout->addLayout(footer);
     m_resolution->setEnabled(false);
     m_native->setEnabled(false);
@@ -350,79 +364,35 @@ VideoDownloaderDialog::VideoDownloaderDialog(QWidget* parent)
 QString VideoDownloaderDialog::downloaderPath() const
 {
 #ifdef Q_OS_WIN
-    const QString local = QDir(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation)).filePath("tools/yt-dlp.exe");
-    if (QFileInfo::exists(local)) return local;
-    const QString system = QStandardPaths::findExecutable("yt-dlp.exe");
-    if (!system.isEmpty()) return system;
+    // Bundled yt-dlp.exe next to the executable (like ffmpeg.exe), then PATH.
+    const QString appYtDlp = QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("yt-dlp.exe"));
+    if (QFileInfo::exists(appYtDlp)) return appYtDlp;
+    return QStandardPaths::findExecutable(QStringLiteral("yt-dlp.exe"));
+#elif defined(Q_OS_ANDROID)
+    // Android does not bundle yt-dlp (.exe cannot run on ARM). Video downloading is
+    // intentionally unavailable on the Android build; the download button stays hidden.
+    return QString();
 #else
-    const QString system = QStandardPaths::findExecutable("yt-dlp");
-    if (!system.isEmpty()) return system;
+    return QStandardPaths::findExecutable(QStringLiteral("yt-dlp"));
 #endif
-    return {};
 }
 
 void VideoDownloaderDialog::installDownloader(bool forInfo)
 {
 #ifdef Q_OS_WIN
-    const QString path = QDir(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation)).filePath("tools/yt-dlp.exe");
-    QDir().mkpath(QFileInfo(path).absolutePath());
-    m_pendingUrl = m_url->text().trimmed();
-    m_pendingFolder = m_folder->text().trimmed();
-    m_installForInfo = forInfo;
-    m_installing = true;
-    setBusy(true);
-    m_status->setText(forInfo ? L("Preparing video information…", "영상 정보 준비 중…")
-                              : L("Preparing yt-dlp…", "yt-dlp 준비 중…"));
-    m_log->appendPlainText(L("Downloading the official yt-dlp Windows release.", "공식 yt-dlp Windows 버전을 다운로드합니다."));
-    QNetworkRequest request(QUrl("https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"));
-    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
-    QNetworkReply* reply = m_network->get(request);
-    connect(reply, &QNetworkReply::downloadProgress, this, [this](qint64 received, qint64 total) {
-        if (total > 0) m_progress->setValue(int(received * 100 / total));
-    });
-    connect(reply, &QNetworkReply::finished, this, [this, reply, path] {
-        const QByteArray data = reply->readAll();
-        const auto error = reply->error();
-        const QString errorText = reply->errorString();
-        reply->deleteLater();
-        if (!m_installing) return;
-        const bool forInfo = m_installForInfo;
-        m_installing = false;
-        m_installForInfo = false;
-        if (error != QNetworkReply::NoError || data.size() < 1024 * 1024) {
-            setBusy(false);
-            if (forInfo) {
-                m_infoLoading = false;
-                showVideoInfoError(L("Could not download yt-dlp: %1", "yt-dlp를 다운로드하지 못했습니다: %1").arg(errorText));
-                setBusy(false);
-            } else {
-                m_status->setText(L("Could not download yt-dlp: %1", "yt-dlp를 다운로드하지 못했습니다: %1").arg(errorText));
-            }
-            return;
-        }
-        QFile file(path);
-        if (!file.open(QIODevice::WriteOnly) || file.write(data) != data.size()) {
-            setBusy(false);
-            const QString error = L("Could not save yt-dlp in the app data folder.", "앱 데이터 폴더에 yt-dlp를 저장하지 못했습니다.");
-            if (forInfo) {
-                m_infoLoading = false;
-                showVideoInfoError(error);
-                setBusy(false);
-            } else {
-                m_status->setText(error);
-            }
-            return;
-        }
-        file.close();
-        m_progress->setValue(0);
-        m_status->setText(L("yt-dlp is ready.", "yt-dlp 준비 완료."));
-        if (forInfo) lookupVideoInfo();
-        else {
-            m_url->setText(m_pendingUrl);
-            m_folder->setText(QDir::toNativeSeparators(m_pendingFolder));
-            startDownload();
-        }
-    });
+    const QString message = L(
+        "CHARONOS bundles yt-dlp.exe next to CHARONOS.exe for the video downloader. "
+        "To update it, download a newer yt-dlp.exe from "
+        "https://github.com/yt-dlp/yt-dlp/releases and replace the bundled file.",
+        "CHARONOS는 비디오 다운로더용 yt-dlp.exe를 CHARONOS.exe 옆에 번들로 포함합니다. "
+        "업데이트하려면 https://github.com/yt-dlp/yt-dlp/releases에서 최신 yt-dlp.exe를 내려받아 번들 파일을 교체하세요.");
+    if (forInfo) {
+        m_infoLoading = false;
+        showVideoInfoError(message);
+    } else {
+        m_status->setText(L("Install yt-dlp from a trusted source, then retry.", "신뢰하는 출처에서 yt-dlp를 설치한 뒤 다시 시도하세요."));
+        QMessageBox::information(this, L("yt-dlp required", "yt-dlp 필요"), message);
+    }
 #else
     Q_UNUSED(forInfo);
     const QString message = L("Install yt-dlp and make it available on PATH, then try again.",
@@ -444,7 +414,7 @@ void VideoDownloaderDialog::handleUrlChanged()
         m_thumbnailReply->abort();
         m_thumbnailReply = nullptr;
     }
-    m_thumbnail->setPixmap(QPixmap());
+    m_thumbnail->setPixmap(Icons::icon("thumbnail").pixmap(32, 32));
     m_thumbnail->setText(L("No preview", "미리보기 없음"));
     m_infoTitle->setText(L("Checking video link…", "영상 링크 확인 중…"));
     m_infoDetails->clear();
@@ -452,6 +422,7 @@ void VideoDownloaderDialog::handleUrlChanged()
     m_nativeHeight = 0;
     m_resolution->clear();
     m_resolution->addItem(L("Best available", "최고 해상도"), 0);
+    m_statusIcon->setPixmap(Icons::icon("download-progress").pixmap(16, 16));
 
     const QUrl url(m_url->text().trimmed());
     const bool valid = url.isValid() && (url.scheme() == "http" || url.scheme() == "https") && !url.host().isEmpty();
@@ -472,8 +443,7 @@ void VideoDownloaderDialog::handleUrlChanged()
 void VideoDownloaderDialog::lookupVideoInfo()
 {
     const QString url = m_url->text().trimmed();
-    const QUrl parsed(url);
-    if (!parsed.isValid() || (parsed.scheme() != "http" && parsed.scheme() != "https") || parsed.host().isEmpty()) {
+    if (!SecurityHelpers::isSafeDownloadUrl(url)) {
         m_infoLoading = false;
         setBusy(false);
         return;
@@ -599,13 +569,14 @@ void VideoDownloaderDialog::showVideoInfoError(const QString& message)
 
 void VideoDownloaderDialog::loadThumbnail(const QString& url, quint64 generation)
 {
-    QNetworkRequest request{QUrl(url)};
-    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
-    QNetworkReply* reply = m_network->get(request);
+    // The URL comes from the video metadata, so treat it as untrusted: no localhost/private/
+    // metadata targets (also after redirects), no non-http(s) schemes, and a hard size cap.
+    QNetworkReply* reply = SecurityHelpers::getUntrusted(*m_network, url, kMaxThumbnailBytes);
+    if (!reply) return;
     m_thumbnailReply = reply;
     connect(reply, &QNetworkReply::finished, this, [this, reply, generation] {
         const QByteArray data = reply->readAll();
-        const bool succeeded = reply->error() == QNetworkReply::NoError;
+        const bool succeeded = reply->error() == QNetworkReply::NoError && data.size() <= kMaxThumbnailBytes;
         reply->deleteLater();
         if (generation != m_infoGeneration) return;
         if (m_thumbnailReply == reply) m_thumbnailReply = nullptr;
@@ -619,8 +590,7 @@ void VideoDownloaderDialog::loadThumbnail(const QString& url, quint64 generation
 
 void VideoDownloaderDialog::ensureDownloaderAndStart()
 {
-    const QUrl url(m_url->text().trimmed());
-    if (!url.isValid() || (url.scheme() != "http" && url.scheme() != "https") || url.host().isEmpty()) {
+    if (!SecurityHelpers::isSafeDownloadUrl(m_url->text())) {
         QMessageBox::warning(this, L("Video Downloader", "비디오 다운로더"), L("Paste a valid http or https video link.", "올바른 http 또는 https 영상 링크를 붙여넣으세요."));
         m_url->setFocus();
         return;
@@ -630,7 +600,6 @@ void VideoDownloaderDialog::ensureDownloaderAndStart()
         return;
     }
     QSettings().setValue("videoDownloader/dir", QDir::fromNativeSeparators(m_folder->text().trimmed()));
-    m_retriedAfterUpdate = false;
     if (!downloaderPath().isEmpty()) {
         startDownload();
         return;
@@ -647,13 +616,14 @@ void VideoDownloaderDialog::ensureDownloaderAndStart()
 #endif
 }
 
-void VideoDownloaderDialog::startDownload(bool retry)
+void VideoDownloaderDialog::startDownload()
 {
     m_outputFile.clear();
     m_consoleBuffer.clear();
     m_processOutput.clear();
     m_progress->setValue(0);
-    if (!retry) m_log->clear();
+    m_log->clear();
+    m_statusIcon->setPixmap(Icons::icon("download-progress").pixmap(16, 16));
     setBusy(true);
     m_status->setText(L("Downloading video…", "영상 다운로드 중…"));
 #ifdef Q_OS_ANDROID
@@ -708,24 +678,6 @@ void VideoDownloaderDialog::startDownload(bool retry)
     if (!m_process.waitForStarted(3000)) {
         setBusy(false);
         m_status->setText(L("Could not start yt-dlp: %1", "yt-dlp를 실행하지 못했습니다: %1").arg(m_process.errorString()));
-    }
-}
-
-void VideoDownloaderDialog::updateAndRetry()
-{
-    m_updating = true;
-    m_log->appendPlainText(L("The selected formats are no longer available. Updating yt-dlp and retrying once.",
-                             "요청한 영상 포맷을 사용할 수 없습니다. yt-dlp를 업데이트한 뒤 한 번 다시 시도합니다."));
-    m_status->setText(L("Updating yt-dlp…", "yt-dlp 업데이트 중…"));
-    setBusy(true);
-    m_process.setProgram(downloaderPath());
-    m_process.setArguments({"-U"});
-    m_process.setWorkingDirectory(m_folder->text().trimmed());
-    m_process.start();
-    if (!m_process.waitForStarted(3000)) {
-        m_updating = false;
-        setBusy(false);
-        m_status->setText(L("Could not update yt-dlp. Update it manually and retry.", "yt-dlp를 업데이트하지 못했습니다. 직접 업데이트한 뒤 다시 시도하세요."));
     }
 }
 
@@ -802,18 +754,7 @@ void VideoDownloaderDialog::cancelOrClose()
         return;
     }
 #endif
-    if (m_installing) {
-        const bool forInfo = m_installForInfo;
-        m_installing = false;
-        m_installForInfo = false;
-        for (QNetworkReply* reply : m_network->findChildren<QNetworkReply*>()) reply->abort();
-        if (forInfo) {
-            m_infoLoading = false;
-            showVideoInfoError(L("Video information lookup canceled.", "영상 정보 확인을 취소했습니다."));
-        }
-        setBusy(false);
-        m_status->setText(L("Canceled", "취소됨"));
-    } else if (m_process.state() != QProcess::NotRunning) {
+    if (m_process.state() != QProcess::NotRunning) {
         if (m_fetchingInfo) {
             m_infoDebounce.stop();
             m_infoUrl.clear();

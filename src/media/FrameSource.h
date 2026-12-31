@@ -38,6 +38,10 @@ public:
     // True when decode() may run concurrently from several threads.
     virtual bool supportsParallelDecode() const { return false; }
 
+    // Grows or shrinks the number of available frames. Only sources whose frame count is mutable
+    // (the 2D animation canvas) implement this; it returns false for decoded media.
+    virtual bool setFrameCount(int64_t count) { Q_UNUSED(count); return false; }
+
     // Called from the decode thread after the source sat unused for a while: drop what can be
     // rebuilt on the next decode (codec contexts, frame-thread buffers, scalers) to free RAM.
     virtual void releaseIdleResources() {}

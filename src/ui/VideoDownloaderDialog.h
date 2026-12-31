@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QPointer>
 #include <QDialog>
 #include <QElapsedTimer>
 #include <QProcess>
@@ -35,8 +36,7 @@ private:
     void showVideoInfoError(const QString& message);
     void loadThumbnail(const QString& url, quint64 generation);
     void ensureDownloaderAndStart();
-    void startDownload(bool retry = false);
-    void updateAndRetry();
+    void startDownload();
     void appendOutput(const QString& text);
     void updateProgress(const QString& text);
     void setBusy(bool busy);
@@ -54,19 +54,15 @@ private:
     QLabel* m_infoTitle = nullptr;
     QLabel* m_infoDetails = nullptr;
     QLabel* m_status = nullptr;
+    QLabel* m_statusIcon = nullptr;
     QProgressBar* m_progress = nullptr;
     QPlainTextEdit* m_log = nullptr;
     QPushButton* m_download = nullptr;
     QPushButton* m_cancel = nullptr;
     QProcess m_process;
     QNetworkAccessManager* m_network = nullptr;
-    QNetworkReply* m_thumbnailReply = nullptr;
+    QPointer<QNetworkReply> m_thumbnailReply;  // deletes itself when it finishes
     QString m_outputFile;
-    QString m_pendingUrl;
-    QString m_pendingFolder;
-    bool m_installing = false;
-    bool m_updating = false;
-    bool m_retriedAfterUpdate = false;
     QByteArray m_processOutput;
     QByteArray m_consoleBuffer;
     QByteArray m_infoOutput;
@@ -78,7 +74,6 @@ private:
     bool m_infoLoading = false;
     bool m_videoInfoReady = false;
     bool m_pendingInfoLookup = false;
-    bool m_installForInfo = false;
     int m_nativeHeight = 0;
     QTimer m_androidPoll;
     QString m_androidStatusPath;

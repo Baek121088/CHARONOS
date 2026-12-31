@@ -21,5 +21,8 @@ struct AudioClip {
     // long decode early (app closing); soundtracks longer than kMaxSeconds are refused instead of
     // exhausting memory.
     static constexpr double kMaxSeconds = 4.0 * 3600.0;
-    static std::shared_ptr<AudioClip> decode(const QString& path, QString* error, const std::atomic<bool>* cancel = nullptr);
+    // maxSeconds is a test hook; production callers use the kMaxSeconds budget. The cap is
+    // enforced on actually produced samples, not on the container-declared duration.
+    static std::shared_ptr<AudioClip> decode(const QString& path, QString* error, const std::atomic<bool>* cancel = nullptr,
+                                             double maxSeconds = kMaxSeconds);
 };

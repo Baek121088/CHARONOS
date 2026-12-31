@@ -33,7 +33,21 @@ QRectF stillFrameBounds(QSize media, const Source& source, int frame, const Stil
 QImage composeStillFrame(const QImage& frame, const Source& source, int localFrame, const StillFrameOptions& options);
 
 struct ExportJob {
-    enum class Format { Mp4H264, Mp4Nvenc, Mp4HevcNvenc, MovProRes, PngSequence, JpgSequence, TiffSequence };
+    enum class Format {
+        Mp4H264,
+        Mp4Nvenc,
+        Mp4HevcNvenc,
+        MovProRes,
+        PngSequence,
+        JpgSequence,
+        TiffSequence,
+        // Appended after the 1.x formats so stored format indices stay valid.
+        Mp4Auto,
+        Mp4H264Auto,
+        Mp4HevcAuto,
+        Mp4Av1Auto,
+        Mp4Av1Svt
+    };
 
     Format format = Format::Mp4H264;
     QString output;  // video file, or "<folder>/<base>" for sequences
@@ -45,11 +59,13 @@ struct ExportJob {
     double scale = 1.0;
     double margin = 0.0; // fractional border on every edge, includes off-video annotations
     bool notes = true;
+    bool includeOutside = false;  // expand output to include annotations outside the video
     bool explicitNotesOnly = false;
     bool caption = false;
     bool tracks = false;
     int trackRange = 0;
     bool audio = true;  // video formats only
+    bool hardware = true;  // Auto/family formats may use GPU encoders
     std::map<QString, std::shared_ptr<AudioClip>> audioClips;  // already decoded by the app (null = no track)
 
     // A/B comparison, laid out like the viewer. The sequence is A on its own; B follows it.
@@ -61,6 +77,7 @@ struct ExportJob {
         std::vector<double> bTime;     // B clock (seconds) at the start of each A frame, one extra at the end
         double wipe = 0.5;
         bool audioFromB = false;
+        bool audioBoth = false;  // A + B together (-3 dB each), A stays the clock
     } compare;
 
     // 1.1 multi-track timeline: each frame is composed from its layers (bottom track first) on
@@ -71,6 +88,7 @@ struct ExportJob {
         QRectF rect;  // canvas pixels
         double opacity = 1.0;
         BlendMode blend = BlendMode::Normal;
+        AdjustStack adjust;    // source + clip adjustments (fx); opacity ones are already in `opacity`
         bool primary = false;  // its annotations and tracks are drawn
     };
     bool timeline = false;
@@ -85,9 +103,13 @@ struct ExportJob {
     double filterThreshold = 0.5;
     std::map<QString, QImage> plates;  // background plates (moving silhouette)
 
-    bool isSequence() const { return format >= Format::PngSequence; }
+    bool isSequence() const { return format == Format::PngSequence || format == Format::JpgSequence || format == Format::TiffSequence; }
     int64_t frameCount() const { return last - first + 1; }
 };
 
 // Runs on a worker thread. Decodes each source independently of the viewer's cache.
-bool runExport(const ExportJob& job, std::atomic<int64_t>& done, const std::atomic<bool>& cancel, QString* error);
+// The job is taken by value so the session layer stack can be baked into its annotations
+// (hidden layers dropped, layer opacity folded in) before any frame is composed.
+// usedCodec/usedFallback are optional outputs describing the concrete encoder that was opened.
+bool runExport(ExportJob job, std::atomic<int64_t>& done, const std::atomic<bool>& cancel, QString* error,
+               QString* usedCodec = nullptr, bool* usedFallback = nullptr);

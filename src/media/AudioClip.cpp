@@ -7,6 +7,9 @@ extern "C" {
 #include <libswresample/swresample.h>
 }
 
+#include <algorithm>
+#include <new>
+
 namespace {
 QString avError(int code)
 {
@@ -16,8 +19,10 @@ QString avError(int code)
 }
 } // namespace
 
-std::shared_ptr<AudioClip> AudioClip::decode(const QString& path, QString* error, const std::atomic<bool>* cancel)
+std::shared_ptr<AudioClip> AudioClip::decode(const QString& path, QString* error, const std::atomic<bool>* cancel,
+                                             double maxSeconds)
 {
+    (void)maxSeconds;  // pre-fix: the declared-duration check below is the only cap
     AVFormatContext* fmt = nullptr;
     AVCodecContext* dec = nullptr;
     SwrContext* swr = nullptr;
@@ -69,51 +74,77 @@ std::shared_ptr<AudioClip> AudioClip::decode(const QString& path, QString* error
     const double seconds = st->duration > 0                 ? av_q2d(st->time_base) * st->duration
                            : fmt->duration > 0              ? fmt->duration / double(AV_TIME_BASE)
                                                             : 0.0;
-    if (seconds > kMaxSeconds) {
-        if (error) *error = QStringLiteral("Soundtrack longer than %1 hours is not loaded").arg(kMaxSeconds / 3600.0);
+    // The container duration is only a hint (a crafted file can under-report it). Enforce the
+    // same budget on the samples actually produced below. seconds <= 0 means "unknown": the loop
+    // cap still applies.
+    const double budget = maxSeconds > 0 ? std::min(maxSeconds, kMaxSeconds) : kMaxSeconds;
+    if (seconds > budget) {
+        if (error) *error = QStringLiteral("Soundtrack longer than %1 hours is not loaded").arg(budget / 3600.0);
         cleanup();
         return {};
     }
-    auto clip = std::make_shared<AudioClip>();
-    if (dec->sample_rate > 0 && seconds > 0) clip->pcm.reserve(size_t(seconds * kRate * 2) + 4096);
+    const int64_t maxFrames = int64_t(budget * kRate);
+    try {
+        auto clip = std::make_shared<AudioClip>();
+        if (dec->sample_rate > 0 && seconds > 0) clip->pcm.reserve(size_t(std::min(seconds, budget) * kRate * 2) + 4096);
 
-    // Where the first sample sits on the container clock (shared with the video's frame times).
-    // Taken from the first decoded frame, i.e. after the decoder dropped AAC/MP3 priming samples.
-    bool haveStart = false;
-    if (st->start_time != AV_NOPTS_VALUE) clip->startTime = st->start_time * av_q2d(st->time_base);
+        // Where the first sample sits on the container clock (shared with the video's frame times).
+        // Taken from the first decoded frame, i.e. after the decoder dropped AAC/MP3 priming samples.
+        bool haveStart = false;
+        if (st->start_time != AV_NOPTS_VALUE) clip->startTime = st->start_time * av_q2d(st->time_base);
 
-    auto convert = [&](const AVFrame* f) {
-        if (f && !haveStart) {
-            const int64_t ts = f->best_effort_timestamp != AV_NOPTS_VALUE ? f->best_effort_timestamp : f->pts;
-            if (ts != AV_NOPTS_VALUE) clip->startTime = ts * av_q2d(st->time_base);
-            haveStart = true;
-        }
-        const int maxOut = swr_get_out_samples(swr, f ? f->nb_samples : 0);
-        if (maxOut <= 0) return;
-        const size_t at = clip->pcm.size();
-        clip->pcm.resize(at + size_t(maxOut) * 2);
-        uint8_t* out = reinterpret_cast<uint8_t*>(clip->pcm.data() + at);
-        const int got = swr_convert(swr, &out, maxOut, f ? const_cast<const uint8_t**>(f->extended_data) : nullptr,
-                                    f ? f->nb_samples : 0);
-        clip->pcm.resize(at + size_t(std::max(0, got)) * 2);
-    };
+        auto convert = [&](const AVFrame* f) {
+            if (f && !haveStart) {
+                const int64_t ts = f->best_effort_timestamp != AV_NOPTS_VALUE ? f->best_effort_timestamp : f->pts;
+                if (ts != AV_NOPTS_VALUE) clip->startTime = ts * av_q2d(st->time_base);
+                haveStart = true;
+            }
+            const int maxOut = swr_get_out_samples(swr, f ? f->nb_samples : 0);
+            if (maxOut <= 0) return;
+            const size_t at = clip->pcm.size();
+            clip->pcm.resize(at + size_t(maxOut) * 2);
+            uint8_t* out = reinterpret_cast<uint8_t*>(clip->pcm.data() + at);
+            const int got = swr_convert(swr, &out, maxOut, f ? const_cast<const uint8_t**>(f->extended_data) : nullptr,
+                                        f ? f->nb_samples : 0);
+            clip->pcm.resize(at + size_t(std::max(0, got)) * 2);
+        };
 
-    while (av_read_frame(fmt, pkt) >= 0) {
-        if (cancel && cancel->load()) {
-            av_packet_unref(pkt);
+        auto overBudget = [&] {
+            if (clip->frames() <= maxFrames) return false;
+            if (error) *error = QStringLiteral("Soundtrack exceeds the allowed duration");
             cleanup();
-            return {};
-        }
-        if (pkt->stream_index == stream && avcodec_send_packet(dec, pkt) >= 0)
-            while (avcodec_receive_frame(dec, frame) >= 0) convert(frame);
-        av_packet_unref(pkt);
-    }
-    avcodec_send_packet(dec, nullptr);
-    while (avcodec_receive_frame(dec, frame) >= 0) convert(frame);
-    convert(nullptr);  // flush the resampler
-    cleanup();
+            return true;
+        };
 
-    if (clip->pcm.empty()) return {};
-    if (clip->pcm.capacity() > clip->pcm.size() + clip->pcm.size() / 16) clip->pcm.shrink_to_fit();
-    return clip;
+        while (av_read_frame(fmt, pkt) >= 0) {
+            if (cancel && cancel->load()) {
+                av_packet_unref(pkt);
+                cleanup();
+                return {};
+            }
+            if (pkt->stream_index == stream && avcodec_send_packet(dec, pkt) >= 0) {
+                while (avcodec_receive_frame(dec, frame) >= 0) {
+                    convert(frame);
+                    if (overBudget()) return {};
+                }
+            }
+            av_packet_unref(pkt);
+        }
+        avcodec_send_packet(dec, nullptr);
+        while (avcodec_receive_frame(dec, frame) >= 0) {
+            convert(frame);
+            if (overBudget()) return {};
+        }
+        convert(nullptr);  // flush the resampler
+        if (overBudget()) return {};
+        cleanup();
+
+        if (clip->pcm.empty()) return {};
+        if (clip->pcm.capacity() > clip->pcm.size() + clip->pcm.size() / 16) clip->pcm.shrink_to_fit();
+        return clip;
+    } catch (const std::bad_alloc&) {
+        if (error) *error = QStringLiteral("Out of memory while decoding the soundtrack");
+        cleanup();
+        return {};
+    }
 }

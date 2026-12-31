@@ -19,7 +19,7 @@ ABDelegate::ABDelegate(int idRole, QObject* parent)
 
 QRect ABDelegate::pillRect(const QRect& row, int which) const
 {
-    const int w = 20, h = 16, gap = 4;
+    const int w = 22, h = 16, gap = 4;
     const int right = row.right() - 6 - (which == 0 ? w + gap : 0);
     return QRect(right - w + 1, row.center().y() - h / 2 + 1, w, h);
 }
@@ -55,7 +55,9 @@ void ABDelegate::paint(QPainter* p, const QStyleOptionViewItem& opt, const QMode
     QStyleOptionViewItem o = opt;
     initStyleOption(&o, index);
     o.rect = rowRect(opt);
-    const int buttons = (s & CanB) ? 2 * 20 + 4 + 12 : 20 + 12;
+    // The A pill is always at the fixed left position (pillRect uses which==0 → right-6-24),
+    // so reserve for both pills whether or not B is shown; otherwise the text runs under A.
+    const int buttons = 2 * 22 + 4 + 12;
     const int iconW = o.icon.isNull() ? 0 : o.decorationSize.width() + 8;
     const int avail = std::max(20, o.rect.width() - buttons - iconW - 8);
     o.text = o.fontMetrics.elidedText(o.text, Qt::ElideMiddle, avail);
@@ -65,11 +67,12 @@ void ABDelegate::paint(QPainter* p, const QStyleOptionViewItem& opt, const QMode
     p->save();
     p->setRenderHint(QPainter::Antialiasing);
     QFont f = opt.font;
-    f.setPixelSize(10);
+    f.setPixelSize(11);
     f.setBold(true);
     p->setFont(f);
     for (int which = 0; which < 2; ++which) {
         if (which == 1 && !(s & CanB)) continue;
+        if (which == 0 && !(s & (IsA | CanB))) continue;  // no A pill if not settable
         const bool on = s & (which == 0 ? IsA : IsB);
         const QRectF r = QRectF(pillRect(o.rect, which)).adjusted(0.5, 0.5, -0.5, -0.5);
         // Solid background so a long name running underneath doesn't show through.

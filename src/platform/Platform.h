@@ -2,6 +2,9 @@
 
 #include <QByteArray>
 #include <QString>
+#include <QStringList>
+
+#include <functional>
 
 // Small OS layer: memory figures, default folders and the few things Android does differently
 // (all-files storage access, HTTPS without OpenSSL, opening links).
@@ -32,6 +35,11 @@ QString exportDir();     // where exports go by default
 // plain paths (and open the same way on Windows). Always true elsewhere.
 bool hasStorageAccess();
 void requestStorageAccess();
+
+// Android: opens the system file picker (Storage Access Framework) so media is chosen in the
+// phone's own browser instead of Qt's file dialog. The callback gets plain paths: a real path
+// when the document maps to one, otherwise a copy in the app cache. No-op elsewhere.
+void pickMediaFiles(const std::function<void(const QStringList&)>& done);
 
 // Blocking HTTPS GET (call it off the UI thread). Used on Android, where Qt has no TLS backend
 // without bundled OpenSSL; the desktop builds use QNetworkAccessManager instead.

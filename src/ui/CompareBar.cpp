@@ -2,6 +2,7 @@
 
 #include "Icons.h"
 #include "Lang.h"
+#include "Palette.h"
 
 #include <QBoxLayout>
 #include <QButtonGroup>
@@ -47,6 +48,10 @@ QToolButton* CompareBar::segment(const QString& icon, const QString& text, const
     b->setObjectName("Segment");
     b->setIcon(Icons::icon(icon));
     b->setIconSize(QSize(16, 16));
+    // A checked segment is a light pill with dark text, so its icon needs the dark variant too.
+    QObject::connect(b, &QToolButton::toggled, b, [b, icon](bool on) {
+        b->setIcon(on ? QIcon(Icons::pixmap(icon, Pal::window, 16)) : Icons::icon(icon));
+    });
     b->setText(text);
     b->setToolTip(tip);
     b->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
@@ -98,6 +103,7 @@ CompareBar::CompareBar(QWidget* parent)
         { CompareMode::TopBottom, "stack", L("Stacked", "위아래"), L("A on top, B below  (Shift+3)", "A 위, B 아래  (Shift+3)") },
         { CompareMode::Wipe, "wipe", L("Wipe", "와이프"), L("One picture, split by a draggable line  (Shift+1)", "한 화면을 드래그할 수 있는 선으로 나눔  (Shift+1)") },
         { CompareMode::Blend, "blend", L("Overlay", "겹쳐 보기"), L("B at 50% over A, for spacing and silhouettes  (Shift+4)", "A 위에 B를 50%로 겹침, 간격과 실루엣 확인용  (Shift+4)") },
+        { CompareMode::Grid, "layout", L("4-Up", "4분할"), L("Four videos at once: A, B, C, D in a 2 x 2 grid  (Shift+5)", "영상 4개를 한 번에: A, B, C, D를 2 x 2로  (Shift+5)") },
     };
     for (const auto& [mode, icon, text, tip] : modes) {
         QToolButton* b = segment(icon, text, tip);
@@ -121,7 +127,7 @@ CompareBar::CompareBar(QWidget* parent)
     m_offset->setObjectName("CompareOffset");
     m_offset->setRange(-100000, 100000);
     m_offset->setSuffix(L(" f", " f"));
-    m_offset->setButtonSymbols(QAbstractSpinBox::PlusMinus);
+    m_offset->setButtonSymbols(QAbstractSpinBox::NoButtons);
     m_offset->setToolTip(L("Slide B against A in B frames (+ = B runs ahead). Line up a reference with your shot.",
                            "B를 A에 대해 프레임 단위로 밀기 (+ = B가 앞섬). 레퍼런스와 내 샷의 타이밍을 맞출 때 사용."));
     m_offset->setFixedWidth(84);
@@ -146,25 +152,14 @@ CompareBar::CompareBar(QWidget* parent)
     h2->addWidget(divider());
     h2->addSpacing(6);
 
-    h2->addWidget(caption(L("Draw on", "주석 대상")));
-    m_edit = new QButtonGroup(this);
-    for (int side : { 0, 1 }) {
-        auto* b = new QToolButton;
-        b->setObjectName("Segment");
-        b->setText(side ? QStringLiteral("B") : QStringLiteral("A"));
-        b->setCheckable(true);
-        b->setFocusPolicy(Qt::NoFocus);
-        b->setToolTip(side ? L("Annotate B  (Shift+Tab, or click B's picture)", "B에 주석  (Shift+Tab, 또는 B 화면 클릭)")
-                           : L("Annotate A", "A에 주석"));
-        m_edit->addButton(b, side);
-        h2->addWidget(b);
-    }
     h2->addWidget(caption(L("Sound", "소리")));
     m_audio = new QComboBox;
     m_audio->addItem(L("Auto", "자동"), 0);
     m_audio->addItem(QStringLiteral("A"), 1);
     m_audio->addItem(QStringLiteral("B"), 2);
-    m_audio->setToolTip(L("Which clip is heard. Auto: A if it has sound, otherwise B.", "어느 클립의 소리를 들을지. 자동: A에 소리가 있으면 A, 없으면 B."));
+    m_audio->addItem(L("Both", "둘 다"), 3);
+    m_audio->setToolTip(L("Which clip is heard. Auto: A if it has sound, otherwise B. Both: A and B together.",
+                          "어느 클립의 소리를 들을지. 자동: A에 소리가 있으면 A, 없으면 B. 둘 다: A와 B를 함께."));
     h2->addWidget(m_audio);
     h2->addStretch(1);
     auto* close = new QToolButton;
@@ -190,7 +185,6 @@ CompareBar::CompareBar(QWidget* parent)
     connect(minus, &QToolButton::clicked, m_offset, [this] { m_offset->setValue(m_offset->value() - 1); });
     connect(plus, &QToolButton::clicked, m_offset, [this] { m_offset->setValue(m_offset->value() + 1); });
     connect(zero, &QToolButton::clicked, m_offset, [this] { m_offset->setValue(0); });
-    connect(m_edit, &QButtonGroup::idClicked, this, &CompareBar::editSideChosen);
     connect(m_audio, &QComboBox::activated, this, [this](int i) { emit audioSourceChosen(m_audio->itemData(i).toInt()); });
     connect(close, &QToolButton::clicked, this, &CompareBar::closeRequested);
 }
@@ -209,6 +203,7 @@ void CompareBar::setSources(const QVector<SourceItem>& items, const QString& a, 
     }
     m_a->setCurrentIndex(m_a->findData(a));
     m_b->setCurrentIndex(m_b->findData(b));
+    m_b->setPlaceholderText(L("Add B with +", "+로 B 추가"));  // Item #41 (9): compare with one video
     m_filling = false;
 }
 
@@ -230,15 +225,10 @@ void CompareBar::setOffset(int frames)
     m_filling = false;
 }
 
-void CompareBar::setEditSide(int side)
-{
-    if (QAbstractButton* b = m_edit->button(side)) b->setChecked(true);
-}
-
 void CompareBar::setAudioSource(int mode)
 {
     const QSignalBlocker block(m_audio);
-    m_audio->setCurrentIndex(std::clamp(mode, 0, 2));
+    m_audio->setCurrentIndex(std::clamp(mode, 0, 3));
 }
 
 void CompareBar::setCompact(bool compact)

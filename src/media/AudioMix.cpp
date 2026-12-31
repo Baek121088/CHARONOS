@@ -35,8 +35,10 @@ void AudioMix::render(double t0, double step, int frames, float* out) const
             const int64_t i0 = int64_t(pos);
             const double f = pos - double(i0);
             double g = it.gain;
-            if (it.fadeIn > 0 && p < it.fadeIn) g *= p / it.fadeIn;
-            if (it.fadeOut > 0 && p > double(it.count - it.fadeOut)) g *= std::max(0.0, (double(it.count) - p) / it.fadeOut);
+            const int fadeIn = int(std::min<int64_t>(it.fadeIn, it.count));
+            const int fadeOut = int(std::min<int64_t>(it.fadeOut, it.count));
+            if (fadeIn > 0 && p < fadeIn) g *= p / fadeIn;
+            if (fadeOut > 0 && p > double(it.count - fadeOut)) g *= std::max(0.0, (double(it.count) - p) / fadeOut);
             const int16_t* s = pcm + i0 * 2;
             out[size_t(i) * 2] += float((s[0] * (1 - f) + s[2] * f) * g / 32768.0);
             out[size_t(i) * 2 + 1] += float((s[1] * (1 - f) + s[3] * f) * g / 32768.0);

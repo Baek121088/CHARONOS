@@ -1,0 +1,8 @@
+{
+  "id": "org.charonos.videoanalyzer",
+  "name": "Video Analyzer",
+  "version": "1.0.0",
+  "api_version": 1,
+  "host_min_version": "1.2.7",
+  "entry_point": "videoanalyzer:activate"
+}

@@ -21,6 +21,11 @@ QPolygonF outline(const Annotation& a, const QSizeF& media);
 void paint(QPainter& p, const Annotation& a, const QSizeF& media, double globalOpacity, bool dimmed,
            const QColor& tint = QColor());
 
+// Process-wide preference for annotation rendering. Defaults to true (the historical
+// behaviour); plugins may change it through the public charonos.annotation API.
+void setAntialiasing(bool on);
+bool antialiasing();
+
 // Eraser hit test: distance from point to the (rotated) bbox <= radius.
 bool hit(const Annotation& a, const QSizeF& media, const QPointF& pt, double radius);
 
@@ -30,6 +35,23 @@ bool hitShape(const Annotation& a, const QSizeF& media, const QPointF& pt, doubl
 // Text layout helpers (multi-line).
 QStringList textLines(const Annotation& a);
 double textLineHeight(const Annotation& a);
+QRectF textBackgroundRect(const Annotation& a, const QSizeF& media);
+// Corner radius of the text background in painter pixels for a background of `rectSize`:
+// bgRadius * scale (automatic when bgRadius < 0), never more than half the shorter side.
+double textBackgroundRadius(const Annotation& a, const QSizeF& rectSize);
+
+// Item #41: shapes reuse the background fields. Rectangles and ellipses are filled with
+// bgColor x bgOpacity when useBg is on; a rectangle's bgRadius is its corner radius in media
+// pixels (scaled with the annotation; < 0 = square corners).
+QColor shapeFillColor(const Annotation& a);
+double shapeCornerRadius(const Annotation& a, const QSizeF& rectSize);
+// The object has a corner radius the selection outline can adjust (rectangles, text with a background).
+bool hasCornerRadius(const Annotation& a);
+// Corner radius in media pixels as drawn (0 when the object has none).
+double cornerRadiusPx(const Annotation& a, const QSizeF& media);
+
+// Number of decoded image annotations currently cached (diagnostics/tests).
+int cachedImageCount();
 
 } // namespace AnnotationPainter
 

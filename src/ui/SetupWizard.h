@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Lang.h"
 #include <QDialog>
 #include <QMap>
 
@@ -42,14 +43,14 @@ private:
     int m_page = 0;
 
     // answers (kept across a language rebuild)
-    bool m_korean = false;
+    Lang::Language m_lang = Lang::English;
     QMap<QString, bool> m_panels;
     int m_cachePreset = 1;
     bool m_adaptive = true;
     bool m_trimMinimized = true;
     bool m_hardware = true;
     bool m_updates = true;
-    bool m_mcp = true;
+    bool m_mcp = false;
     bool m_drawingMode = false;
     QString m_exportDir;
 };

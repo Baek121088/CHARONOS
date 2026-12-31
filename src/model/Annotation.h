@@ -30,6 +30,10 @@ struct Annotation {
     bool italic = false;
     bool useBg = false;
     QString bgColor;
+    double bgOpacity = 1.0;
+    // Corner radius of the text background in font pixels (scaled with the annotation like
+    // fontSize). -1 = automatic (14 % of the font size, 2..10 px), the pre-1.2.8 look.
+    double bgRadius = -1.0;
     QString src;  // image data URL or path
 
     // transform (normalized translate, uniform scale, rotation in radians around bbox centre)
@@ -43,6 +47,9 @@ struct Annotation {
     QString clipId;
     int lane = -1;
     QColor clipColor;  // label colour of the clip block (invalid = automatic)
+    // Photoshop-style layer this annotation belongs to. Empty = the session's default layer
+    // (migration target for projects saved before layers were wired to drawings).
+    QString layerId;
 
     QJsonObject extra;  // unknown keys, preserved on save
 

@@ -10,12 +10,104 @@
 #include <QFileInfo>
 #include <QImageWriter>
 #include <QPainter>
+#include <QSet>
 
 #include <algorithm>
 #include <cmath>
 #include <functional>
 #include <map>
 #include <memory>
+
+namespace {
+
+// Bake the session layer stack into the annotations so the rest of the exporter (which only
+// knows about Sources) keeps working unchanged: hidden layers are dropped, and each layer's
+// opacity is folded into its annotations' own opacity.
+void flattenLayers(Project& p)
+{
+    for (Session& s : p.sessions) {
+        for (Source& src : s.sources) {
+            for (auto& [frame, list] : src.annotations) {
+                AnnotationList kept;
+                kept.reserve(list.size());
+                for (Annotation& a : list) {
+                    const Layer* l = s.layer(a.layerId);
+                    if (l && !l->visible) continue;   // unknown layer id = always visible
+                    if (l) a.opacity *= l->opacity;
+                    kept.append(a);
+                }
+                list = std::move(kept);
+            }
+        }
+    }
+}
+
+VideoEncoder::Codec codecForFormat(ExportJob::Format f)
+{
+    switch (f) {
+    case ExportJob::Format::Mp4Nvenc: return VideoEncoder::Codec::H264Nvenc;
+    case ExportJob::Format::Mp4HevcNvenc: return VideoEncoder::Codec::HevcNvenc;
+    case ExportJob::Format::MovProRes: return VideoEncoder::Codec::ProRes422HQ;
+    case ExportJob::Format::Mp4Auto: return VideoEncoder::Codec::Auto;
+    case ExportJob::Format::Mp4H264Auto: return VideoEncoder::Codec::H264Auto;
+    case ExportJob::Format::Mp4HevcAuto: return VideoEncoder::Codec::HevcAuto;
+    case ExportJob::Format::Mp4Av1Auto: return VideoEncoder::Codec::Av1Auto;
+    case ExportJob::Format::Mp4Av1Svt: return VideoEncoder::Codec::Av1Svt;
+    default: return VideoEncoder::Codec::H264;
+    }
+}
+
+// Guard: the output must not overwrite source media. Image sequences keep their files in
+// media.frames (media.path is empty), so both lists are checked; for a sequence every output
+// frame path in the range is checked against them. Used by both the single and timeline paths.
+bool outputOverwritesSource(const ExportJob& job, QString* error)
+{
+    auto normalPath = [](const QString& p) {
+        QString s = QDir::cleanPath(QFileInfo(p).absoluteFilePath());
+#ifdef Q_OS_WIN
+        s = s.toLower();
+#endif
+        return s;
+    };
+    QSet<QString> sourceFiles;
+    for (const Source& s : job.project.sources) {
+        if (!s.media.path.isEmpty()) sourceFiles.insert(normalPath(s.media.path));
+        for (const QString& frame : s.media.frames)
+            if (!frame.isEmpty()) sourceFiles.insert(normalPath(frame));
+    }
+    const bool isSeq = job.isSequence();
+    QString seqDir, seqBase, seqExt;
+    if (isSeq) {
+        const QFileInfo fi(job.output);
+        seqDir = fi.absolutePath();
+        seqBase = fi.fileName();
+        seqExt = job.format == ExportJob::Format::PngSequence   ? "png"
+                 : job.format == ExportJob::Format::JpgSequence ? "jpg"
+                                                                : "tif";
+        // The single-clip writer pads by job.last, the timeline writer by (last-first); check
+        // both widths so a collision cannot slip through either naming scheme.
+        const int widths[] = { std::max(4, int(QString::number(job.last).size())),
+                               std::max(4, int(QString::number(job.last - job.first).size())) };
+        for (int digits : widths)
+            for (int64_t g = job.first; g <= job.last; ++g) {
+                const QString path = QStringLiteral("%1/%2_%3.%4").arg(seqDir, seqBase)
+                                         .arg(g - job.first, digits, 10, QChar('0'))
+                                         .arg(seqExt);
+                if (sourceFiles.contains(normalPath(path))) {
+                    if (error) *error = L("The output would overwrite source media: %1. Choose a different file name.",
+                                          "출력이 소스 미디어를 덮어씁니다: %1. 다른 파일 이름을 사용하세요.").arg(path);
+                    return false;
+                }
+            }
+    } else if (sourceFiles.contains(normalPath(job.output))) {
+        if (error) *error = L("The output file is also a source media. Choose a different file name.",
+                              "출력 파일이 소스 미디어와 같습니다. 다른 파일 이름을 사용하세요.");
+        return false;
+    }
+    return true;
+}
+
+} // namespace
 
 QRectF stillFrameBounds(QSize media, const Source& source, int frame, const StillFrameOptions& o)
 {
@@ -83,14 +175,19 @@ QImage composeFrame(const QImage& frame, const Source& source, int localFrame, Q
 
     const QSizeF src(frame.size());
     const double border = 1 + 2 * std::clamp(margin, 0.0, 1.0);
-    const double s = std::min(outSize.width() / (src.width() * border), outSize.height() / (src.height() * border));
-    const QRectF r(QPointF((outSize.width() - src.width() * s) / 2, (outSize.height() - src.height() * s) / 2), src * s);
+    // Fill the output without letterboxing: stretch to the output aspect ratio.
+    // The caller sets outSize from the canvas; if the source aspect differs, the video fills
+    // the frame instead of leaving empty bars on the sides.
+    const double sw = outSize.width() / (src.width() * border);
+    const double sh = outSize.height() / (src.height() * border);
+    const QSizeF scaled(src.width() * sw, src.height() * sh);
+    const QRectF r(QPointF((outSize.width() - scaled.width()) / 2, (outSize.height() - scaled.height()) / 2), scaled);
     p.drawImage(r, frame);
 
     if (withNotes) {
         p.save();
         p.translate(r.topLeft());
-        p.scale(s, s);
+        p.scale(sw, sh);
         for (const Source::Entry& e : source.renderable(localFrame, explicitNotesOnly))
             AnnotationPainter::paint(p, source.evaluated(*e.annotation, localFrame), src, 1.0, false);
         p.restore();
@@ -99,10 +196,10 @@ QImage composeFrame(const QImage& frame, const Source& source, int localFrame, Q
     if (withTracks && !source.tracks.isEmpty()) {
         p.save();
         p.translate(r.topLeft());
-        p.scale(s, s);
+        p.scale(sw, sh);
         TrackPainter::Style st;
         st.range = trackRange;
-        st.unit = std::max(1.0, outSize.height() / 720.0) / s;
+        st.unit = std::max(1.0, outSize.height() / 720.0) / sw;
         TrackPainter::paint(p, source.tracks, localFrame, src, st);
         p.restore();
     }
@@ -157,14 +254,15 @@ FrameSource* openDecoder(DecoderMap& decoders, const Source& s, QString* error)
     if (it != decoders.end()) return it->second.get();
     QString err;
     std::unique_ptr<FrameSource> src;
-    if (s.media.kind == MediaRef::Kind::Canvas) src = std::make_unique<CanvasSource>(QSize(s.media.width, s.media.height), s.frameCount, s.fps);
+    if (s.media.kind == MediaRef::Kind::Canvas) src = std::make_unique<CanvasSource>(QSize(s.media.width, s.media.height), s.frameCount, s.fps, s.media.canvasColor);
     else src = MediaLibrary::openSource(s.media.isSequence(), s.media.path, s.media.frames, s.fps, &err);
     if (!src && error) *error = QStringLiteral("%1: %2").arg(s.displayName(), err);
     return (decoders[s.id] = std::move(src)).get();
 }
 
 // 1.1: the multi-track timeline, composed frame by frame like the viewer.
-bool runTimelineExport(const ExportJob& job, std::atomic<int64_t>& done, const std::atomic<bool>& cancel, QString* error)
+bool runTimelineExport(const ExportJob& job, std::atomic<int64_t>& done, const std::atomic<bool>& cancel, QString* error,
+                       QString* usedCodec, bool* usedFallback)
 {
     if (job.canvas.isEmpty() || int64_t(job.layers.size()) != job.frameCount()) {
         if (error) *error = L("Invalid export settings.", "내보내기 설정이 올바르지 않습니다.");
@@ -188,11 +286,10 @@ bool runTimelineExport(const ExportJob& job, std::atomic<int64_t>& done, const s
         seqExt = job.format == ExportJob::Format::PngSequence ? "png" : job.format == ExportJob::Format::JpgSequence ? "jpg" : "tif";
         QDir().mkpath(seqDir);
     } else {
-        const VideoEncoder::Codec codec = job.format == ExportJob::Format::Mp4Nvenc       ? VideoEncoder::Codec::H264Nvenc
-                                          : job.format == ExportJob::Format::Mp4HevcNvenc ? VideoEncoder::Codec::HevcNvenc
-                                          : job.format == ExportJob::Format::MovProRes    ? VideoEncoder::Codec::ProRes422HQ
-                                                                                          : VideoEncoder::Codec::H264;
-        if (!encoder.open(job.output, codec, outSize, job.fps, withAudio, error)) return false;
+        const VideoEncoder::Codec codec = codecForFormat(job.format);
+        if (!encoder.open(job.output, codec, outSize, job.fps, withAudio, error, job.hardware)) return false;
+        if (usedCodec) *usedCodec = encoder.chosenName();
+        if (usedFallback) *usedFallback = encoder.fallbackUsed();
     }
     const int digits = std::max(4, int(QString::number(job.last - job.first).size()));
     int64_t samplesDone = 0;
@@ -224,11 +321,15 @@ bool runTimelineExport(const ExportJob& job, std::atomic<int64_t>& done, const s
                 if (error) *error = L("%1 frame %2: %3", "%1 프레임 %2: %3").arg(src->displayName()).arg(l.local).arg(err);
                 return false;
             }
+            // Same order as the viewer: adjustments (fx), then the analysis filter.
+            frame = adjust::applied(frame, l.adjust);
             frame = filtered(job, l.sourceId, frame, [&] {
                 QImage prev;
                 if (l.local > 0) dec->decode(l.local - 1, prev, nullptr);
                 return prev;
             });
+            // Layer styles (shadow, glow, stroke) under the picture, only on the canvas.
+            adjust::paintStyles(p, l.rect, l.adjust, l.opacity, QRectF(QPointF(0, 0), QSizeF(job.canvas)), s);
             p.setOpacity(std::clamp(l.opacity, 0.0, 1.0));
             p.setCompositionMode(compositionOf(l.blend));
             p.drawImage(l.rect, frame);
@@ -307,7 +408,8 @@ bool runTimelineExport(const ExportJob& job, std::atomic<int64_t>& done, const s
 
 } // namespace
 
-bool runExport(const ExportJob& job, std::atomic<int64_t>& done, const std::atomic<bool>& cancel, QString* error)
+bool runExport(ExportJob job, std::atomic<int64_t>& done, const std::atomic<bool>& cancel, QString* error,
+               QString* usedCodec, bool* usedFallback)
 {
     if (job.output.trimmed().isEmpty() || job.first < 0 || job.last < job.first || job.last >= job.sequence.total || job.fps <= 0 || job.scale <= 0) {
         if (error) *error = L("Invalid export settings.", "내보내기 설정이 올바르지 않습니다.");
@@ -317,14 +419,18 @@ bool runExport(const ExportJob& job, std::atomic<int64_t>& done, const std::atom
         if (error) *error = L("Cannot create output folder.", "출력 폴더를 만들 수 없습니다.");
         return false;
     }
-    if (job.timeline) return runTimelineExport(job, done, cancel, error);
+    // Layers: hide/opacity are a property of the session, not of the source, so bake them into
+    // the annotations once before any frame is composed.
+    flattenLayers(job.project);
+    if (!outputOverwritesSource(job, error)) return false;
+    if (job.timeline) return runTimelineExport(job, done, cancel, error, usedCodec, usedFallback);
     std::map<QString, std::unique_ptr<FrameSource>> decoders;
     auto decoderFor = [&](const Source& s) -> FrameSource* {
         auto it = decoders.find(s.id);
         if (it != decoders.end()) return it->second.get();
         QString err;
         std::unique_ptr<FrameSource> src;
-        if (s.media.kind == MediaRef::Kind::Canvas) src = std::make_unique<CanvasSource>(QSize(s.media.width, s.media.height), s.frameCount, s.fps);
+        if (s.media.kind == MediaRef::Kind::Canvas) src = std::make_unique<CanvasSource>(QSize(s.media.width, s.media.height), s.frameCount, s.fps, s.media.canvasColor);
         else src = MediaLibrary::openSource(s.media.isSequence(), s.media.path, s.media.frames, s.fps, &err);
         if (!src && error) *error = QStringLiteral("%1: %2").arg(s.displayName(), err);
         return (decoders[s.id] = std::move(src)).get();
@@ -358,11 +464,8 @@ bool runExport(const ExportJob& job, std::atomic<int64_t>& done, const std::atom
     const QRectF bBox = cmp.layout == Layout::SideBySide  ? aBox.translated(aBox.width(), 0)
                         : cmp.layout == Layout::TopBottom ? aBox.translated(0, aBox.height())
                                                           : aBox;
-    auto fit = [](QSizeF media, const QRectF& box) {
-        const double s = std::min(box.width() / media.width(), box.height() / media.height());
-        const QSizeF size = media * s;
-        return QRectF(box.center() - QPointF(size.width() / 2, size.height() / 2), size);
-    };
+    // Stretch to fill the box — no letterboxing/pillarboxing regardless of source aspect ratio.
+    auto fit = [](QSizeF, const QRectF& box) { return box; };
 
     // Audio: is there any in the range at all? (no point writing a silent track otherwise)
     std::map<QString, std::shared_ptr<AudioClip>> audio = job.audioClips;
@@ -375,33 +478,39 @@ bool runExport(const ExportJob& job, std::atomic<int64_t>& done, const std::atom
     bool withAudio = false;
     if (job.audio && !job.isSequence()) {
         if (bSrc && cmp.audioFromB) withAudio = audioFor(*bSrc) != nullptr;
-        else
+        else {
             for (const Sequence::Segment& seg : job.sequence.segments)
                 if (seg.start <= job.last && seg.start + seg.count > job.first)
                     if (const Source* s = job.project.find(seg.sourceId); s && audioFor(*s)) withAudio = true;
+            // Both: B may be the only side with sound, so check it too.
+            if (bSrc && cmp.audioBoth && !withAudio) withAudio = audioFor(*bSrc) != nullptr;
+        }
     }
     int64_t samplesDone = 0;
     std::vector<int16_t> abuf;
 
-    VideoEncoder encoder;
+    const bool isSeq = job.isSequence();
     QString seqDir, seqBase, seqExt;
-    if (job.isSequence()) {
+    if (isSeq) {
         const QFileInfo fi(job.output);
         seqDir = fi.absolutePath();
         seqBase = fi.fileName();
         seqExt = job.format == ExportJob::Format::PngSequence   ? "png"
                  : job.format == ExportJob::Format::JpgSequence ? "jpg"
                                                                 : "tif";
+    }
+    const int digits = std::max(4, int(QString::number(job.last).size()));
+
+    VideoEncoder encoder;
+    if (isSeq) {
         QDir().mkpath(seqDir);
     } else {
-        const VideoEncoder::Codec codec = job.format == ExportJob::Format::Mp4Nvenc       ? VideoEncoder::Codec::H264Nvenc
-                                          : job.format == ExportJob::Format::Mp4HevcNvenc ? VideoEncoder::Codec::HevcNvenc
-                                          : job.format == ExportJob::Format::MovProRes    ? VideoEncoder::Codec::ProRes422HQ
-                                                                                          : VideoEncoder::Codec::H264;
-        if (!encoder.open(job.output, codec, outSize, job.fps, withAudio, error)) return false;
+        const VideoEncoder::Codec codec = codecForFormat(job.format);
+        if (!encoder.open(job.output, codec, outSize, job.fps, withAudio, error, job.hardware)) return false;
+        if (usedCodec) *usedCodec = encoder.chosenName();
+        if (usedFallback) *usedFallback = encoder.fallbackUsed();
     }
 
-    const int digits = std::max(4, int(QString::number(job.last).size()));
     QImage frame;
     for (int64_t g = job.first; g <= job.last; ++g) {
         if (cancel) {
@@ -440,6 +549,7 @@ bool runExport(const ExportJob& job, std::atomic<int64_t>& done, const std::atom
             if (error) *error = L("%1 frame %2: %3", "%1 프레임 %2: %3").arg(src->displayName()).arg(local).arg(err);
             return false;
         }
+        frame = adjust::applied(frame, adjust::at(src->adjust, local));  // the source's own fx, as the viewer shows it
         frame = filtered(job, src->id, frame, [&] {
             QImage prev;
             if (local > 0) dec->decode(local - 1, prev, nullptr);
@@ -456,6 +566,7 @@ bool runExport(const ExportJob& job, std::atomic<int64_t>& done, const std::atom
                 if (error) *error = L("%1 frame %2: %3", "%1 프레임 %2: %3").arg(bSrc->displayName()).arg(bLocal).arg(err);
                 return false;
             }
+            bFrame = adjust::applied(bFrame, adjust::at(bSrc->adjust, bLocal));
             bFrame = filtered(job, bSrc->id, bFrame, [&] {
                 QImage prev;
                 if (bLocal > 0) bDec->decode(bLocal - 1, prev, nullptr);
@@ -510,12 +621,13 @@ bool runExport(const ExportJob& job, std::atomic<int64_t>& done, const std::atom
                 const int n = int(target - samplesDone);
                 samplesDone = target;
                 abuf.assign(size_t(std::max(0, n)) * 2, 0);
+                const MediaInfo& info = dec->info();  // A's frame times: A is the master clock
                 const bool fromB = bSrc && cmp.audioFromB && rawLocal + 1 < int64_t(cmp.bTime.size());
-                if (const AudioClip* clip = fromB ? audioFor(*bSrc) : audioFor(*src); clip && n > 0) {
-                    // This frame's real time span (VFR-safe) on the clip's audio; for B, the span B plays under it.
-                    const MediaInfo& info = dec->info();
-                    const double t0 = fromB ? cmp.bTime[size_t(rawLocal)] : info.timeOf(rawLocal);
-                    const double t1 = fromB ? cmp.bTime[size_t(rawLocal + 1)] : info.timeOf(rawLocal + 1);
+                const bool both  = bSrc && cmp.audioBoth && rawLocal + 1 < int64_t(cmp.bTime.size());
+                // Mix one source's audio into this frame's buffer. `additive` sums into what is
+                // already there (the second half of a Both mix) instead of replacing it.
+                auto addAudio = [&](const AudioClip* clip, double t0, double t1, double gain, bool additive) {
+                    if (!clip || n <= 0) return;
                     const double s0 = (t0 - clip->startTime) * clip->rate;
                     const double span = (t1 - t0) * clip->rate;
                     const int64_t frames = clip->frames();
@@ -525,9 +637,25 @@ bool runExport(const ExportJob& job, std::atomic<int64_t>& done, const std::atom
                         const int64_t i0 = int64_t(pos);
                         const double f = pos - double(i0);
                         const int16_t* s = clip->pcm.data() + i0 * 2;
-                        abuf[size_t(j) * 2] = int16_t(std::lround(s[0] * (1 - f) + s[2] * f));
-                        abuf[size_t(j) * 2 + 1] = int16_t(std::lround(s[1] * (1 - f) + s[3] * f));
+                        const double l = (s[0] * (1 - f) + s[2] * f) * gain;
+                        const double r = (s[1] * (1 - f) + s[3] * f) * gain;
+                        const double lout = additive ? abuf[size_t(j) * 2] + l : l;
+                        const double rout = additive ? abuf[size_t(j) * 2 + 1] + r : r;
+                        abuf[size_t(j) * 2]     = int16_t(std::lround(std::clamp(lout, -32768.0, 32767.0)));
+                        abuf[size_t(j) * 2 + 1] = int16_t(std::lround(std::clamp(rout, -32768.0, 32767.0)));
                     }
+                };
+                if (both) {
+                    // Same -3 dB headroom as playback's compareBothMix(); A at its own times (clock),
+                    // B at the comparison's mapped times.
+                    const double gain = dbToGain(-3.0);
+                    addAudio(audioFor(*src), info.timeOf(rawLocal), info.timeOf(rawLocal + 1), gain, false);
+                    addAudio(audioFor(*bSrc), cmp.bTime[size_t(rawLocal)], cmp.bTime[size_t(rawLocal + 1)], gain, true);
+                } else {
+                    // Single source: this frame's real time span (VFR-safe); for B, the span B plays under it.
+                    const double t0 = fromB ? cmp.bTime[size_t(rawLocal)] : info.timeOf(rawLocal);
+                    const double t1 = fromB ? cmp.bTime[size_t(rawLocal + 1)] : info.timeOf(rawLocal + 1);
+                    addAudio(fromB ? audioFor(*bSrc) : audioFor(*src), t0, t1, 1.0, false);
                 }
                 if (n > 0 && !encoder.writeAudio(abuf.data(), n, error)) return false;
             }

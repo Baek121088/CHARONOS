@@ -30,8 +30,7 @@ public:
     void setMode(CompareMode mode);
     void setSyncByTime(bool byTime);
     void setOffset(int frames);
-    void setEditSide(int side);  // 0 = A, 1 = B
-    void setAudioSource(int mode);  // 0 = auto, 1 = A, 2 = B
+    void setAudioSource(int mode);  // 0 = auto, 1 = A, 2 = B, 3 = Both
     // Two rows on a narrow screen (phone), one row otherwise.
     void setCompact(bool compact);
 
@@ -45,7 +44,6 @@ signals:
     void modeChosen(CompareMode mode);
     void syncByTimeChanged(bool byTime);
     void offsetChanged(int frames);
-    void editSideChosen(int side);
     void audioSourceChosen(int mode);
     void closeRequested();
 
@@ -55,7 +53,6 @@ private:
     QComboBox* m_a = nullptr;
     QComboBox* m_b = nullptr;
     QButtonGroup* m_modes = nullptr;
-    QButtonGroup* m_edit = nullptr;
     QComboBox* m_sync = nullptr;
     QComboBox* m_audio = nullptr;
     QSpinBox* m_offset = nullptr;

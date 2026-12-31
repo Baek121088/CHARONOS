@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CHARONOS 플러그인 제작 방침</title>
+<style>
+  :root {
+    --bg: #1e1f22;
+    --panel: #2b2d31;
+    --panel-2: #313338;
+    --text: #dcddde;
+    --muted: #949ba4;
+    --accent: #5865f2;
+    --accent-2: #4752c4;
+    --ok: #23a559;
+    --warn: #f0b232;
+    --danger: #f23f42;
+    --border: #3a3c41;
+    --code-bg: #17181a;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: "Malgun Gothic", "Segoe UI", system-ui, sans-serif;
+    line-height: 1.65;
+    font-size: 15px;
+  }
+  header {
+    background: linear-gradient(135deg, var(--accent), var(--accent-2));
+    color: #fff;
+    padding: 36px 24px 28px;
+  }
+  header h1 { margin: 0 0 6px; font-size: 26px; letter-spacing: -0.3px; }
+  header p { margin: 0; opacity: 0.9; font-size: 14px; }
+  .wrap { max-width: 920px; margin: 0 auto; padding: 0 20px 64px; }
+  nav {
+    position: sticky; top: 0; z-index: 5;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    padding: 10px 20px;
+    display: flex; flex-wrap: wrap; gap: 6px;
+  }
+  nav a {
+    color: var(--muted); text-decoration: none; font-size: 13px;
+    padding: 4px 10px; border-radius: 6px;
+  }
+  nav a:hover { background: var(--panel-2); color: var(--text); }
+  section { margin-top: 34px; }
+  h2 {
+    font-size: 20px; margin: 0 0 12px;
+    padding-bottom: 8px; border-bottom: 1px solid var(--border);
+  }
+  h3 { font-size: 16px; margin: 22px 0 8px; color: #fff; }
+  p { margin: 8px 0; }
+  code {
+    background: var(--code-bg); padding: 1px 6px; border-radius: 5px;
+    font-family: "Cascadia Code", Consolas, monospace; font-size: 13px;
+    color: #e3e5e8;
+  }
+  pre {
+    background: var(--code-bg); border: 1px solid var(--border);
+    border-radius: 8px; padding: 14px 16px; overflow-x: auto;
+    font-family: "Cascadia Code", Consolas, monospace; font-size: 13px;
+  }
+  pre code { background: none; padding: 0; }
+  table { border-collapse: collapse; width: 100%; margin: 12px 0; font-size: 14px; }
+  th, td { text-align: left; padding: 8px 10px; border: 1px solid var(--border); vertical-align: top; }
+  th { background: var(--panel-2); color: #fff; }
+  .callout { border-radius: 8px; padding: 12px 16px; margin: 14px 0; border: 1px solid; }
+  .callout p { margin: 4px 0; }
+  .warn { background: rgba(240,178,50,0.08); border-color: var(--warn); }
+  .danger { background: rgba(242,63,66,0.08); border-color: var(--danger); }
+  .ok { background: rgba(35,165,89,0.08); border-color: var(--ok); }
+  .tag { display: inline-block; font-size: 12px; padding: 1px 8px; border-radius: 999px; background: var(--panel-2); color: var(--muted); }
+  ul, ol { margin: 8px 0; padding-left: 22px; }
+  li { margin: 4px 0; }
+  footer { color: var(--muted); font-size: 12px; text-align: center; padding: 24px; border-top: 1px solid var(--border); margin-top: 40px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 14px; }
+  .card h4 { margin: 0 0 6px; font-size: 14px; color: #fff; }
+  .card p { margin: 0; font-size: 13px; color: var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <h1>CHARONOS 플러그인 제작 방침</h1>
+  <p>Plugin Development Policy · API v1 · CHARONOS 1.2.7+ · 2026-12-03</p>
+</header>
+
+<nav>
+  <a href="#overview">개요</a>
+  <a href="#policy">제작 방침</a>
+  <a href="#package">패키지 형식</a>
+  <a href="#manifest">매니페스트</a>
+  <a href="#api">API 개요</a>
+  <a href="#example">예제</a>
+  <a href="#install">설치·배포</a>
+  <a href="#compat">호환성</a>
+  <a href="#debug">디버깅</a>
+</nav>
+
+<div class="wrap">
+
+<section id="overview">
+  <h2>개요</h2>
+  <p>CHARONOS는 Python 3.14를 <code>pybind11</code>로 내장한 <strong>신뢰 기반(trusted) 인프로세스</strong> 플러그인 생태계를 제공합니다. 플러그인은 호스트가 생성한 Qt 위젯을 <code>charonos.ui</code> API로 채우며, <code>MainWindow</code>·<code>FrameServer</code>·<code>FrameCache</code>·FFmpeg에 직접 접근할 수 없습니다.</p>
+  <div class="callout danger">
+    <p><strong>샌드박스가 아닙니다.</strong> 내장 Python은 CHARONOS 프로세스 안에서 실행됩니다. 플러그인은 앱을 충돌·정지시키거나 사용자 파일·설정·네트워크에 접근할 수 있습니다. 신뢰하는 출처의 플러그인만 설치하세요.</p>
+  </div>
+</section>
+
+<section id="policy">
+  <h2>제작 방침</h2>
+  <div class="grid">
+    <div class="card"><h4>1. 표준 ZIP</h4><p>별도 확장자(<code>.chplugin</code>) 없이 표준 <code>.zip</code>을 공식 배포 형식으로 사용합니다.</p></div>
+    <div class="card"><h4>2. 권한 화이트리스트 없음</h4><p>세분화된 권한 검사를 하지 않습니다. <code>permissions</code>는 정보 제공용이며 강제되지 않습니다.</p></div>
+    <div class="card"><h4>3. 광범위 API</h4><p>미디어·타임라인·프로젝트·주석·설정·내보내기·이벤트·UI를 폭넓게 다룰 수 있습니다.</p></div>
+    <div class="card"><h4>4. 신뢰 모델 명시</h4><p>플러그인은 신뢰 가능한 코드로 문서화되며, 샌드박스 주장을 하지 않습니다.</p></div>
+    <div class="card"><h4>5. 설치 전 경고</h4><p>외부 플러그인 설치 전 신뢰 경고를 표시하고 명시적 승인을 받습니다.</p></div>
+    <div class="card"><h4>6. 최소 검증 유지</h4><p>경로 순회·비안전 경로·손상 ZIP·중복 ID 등 안전 검증만 유지합니다.</p></div>
+  </div>
+  <div class="callout warn">
+    <p><strong>핵심 원칙:</strong> 개발자는 <em>폴더 + manifest.json + 진입점 + ZIP</em> 네 가지만 준비하면 배포할 수 있습니다. 검증은 <strong>안전</strong> 목적일 뿐 <strong>기능 제한</strong>이 아닙니다.</p>
+  </div>
+</section>
+
+<section id="package">
+  <h2>패키지 형식</h2>
+  <p>표준 <code>.zip</code>이 공식 형식이며 <code>.chplugin</code>은 하위 호환 별칭으로 계속 허용됩니다. 압축 루트에 <code>manifest.json</code>이 위치해야 합니다.</p>
+  <pre><code>VideoAnalyzer.zip
+├── manifest.json
+└── videoanalyzer.py</code></pre>
+  <p>설치기는 다음을 거부합니다: 절대 경로, 드라이브 문자, <code>..</code>, 중복 이름, 심볼릭 링크 항목. 항목 수·파일 크기·전체 크기 상한을 두고, 임시 디렉터리에 스테이징 후 검증·교체하며, 이전 버전은 새 버전 검증 전까지 유지됩니다.</p>
+</section>
+
+<section id="manifest">
+  <h2>매니페스트</h2>
+  <p>압축 루트의 <code>manifest.json</code>:</p>
+  <pre><code>{
+  "id": "org.charonos.videoanalyzer",
+  "name": "Video Analyzer",
+  "version": "1.0.0",
+  "api_version": 1,
+  "host_min_version": "1.2.7",
+  "entry_point": "videoanalyzer:activate"
+}</code></pre>
+  <table>
+    <tr><th>필드</th><th>규칙</th></tr>
+    <tr><td><code>id</code></td><td><code>[a-z0-9][a-z0-9.-]{1,63}</code>, 설치된 플러그인 간 유일</td></tr>
+    <tr><td><code>version</code></td><td><code>MAJOR.MINOR.PATCH</code> (숫자, 선행 0 없음)</td></tr>
+    <tr><td><code>api_version</code></td><td>반드시 <code>1</code></td></tr>
+    <tr><td><code>host_min_version</code></td><td>semver <code>&lt;= 1.2.7</code></td></tr>
+    <tr><td><code>entry_point</code></td><td><code>module:attribute</code>; 로드 시 인자 없이 호출</td></tr>
+    <tr><td><code>permissions</code></td><td>선택, 정보 제공 전용(강제 없음)</td></tr>
+  </table>
+  <p>알 수 없는 매니페스트 필드는 무시됩니다(마이너 호환 추가 허용).</p>
+</section>
+
+<section id="api">
+  <h2>API 개요</h2>
+  <pre><code>import charonos
+from charonos import app, commands, events, media, project, settings, tasks, timeline, ui</code></pre>
+  <table>
+    <tr><th>모듈</th><th>주요 기능</th></tr>
+    <tr><td><code>charonos.app</code></td><td><code>version()</code>, <code>api_version()</code>, <code>plugin_id/name/version/dir()</code>, <code>log()</code></td></tr>
+    <tr><td><code>charonos.media</code></td><td><code>open_source()</code>, <code>source_count()</code>, <code>current_clip()</code>, <code>source(id)</code>, <code>sources()</code>, <code>playhead()</code>, <code>duration()</code>, <code>fps()</code>, <code>resolution()</code></td></tr>
+    <tr><td><code>charonos.timeline</code></td><td><code>current_frame()</code>, <code>total_frames()</code>, <code>fps()</code>, <code>playing()</code>, <code>seek()</code>, <code>play()</code>, <code>pause()</code>, <code>stop()</code></td></tr>
+    <tr><td><code>charonos.project</code></td><td><code>name()</code>, <code>session()</code>, <code>source_count()</code>, <code>open()</code>, <code>save()</code></td></tr>
+    <tr><td><code>charonos.annotation</code></td><td><code>list()</code>, <code>add(**fields)</code></td></tr>
+    <tr><td><code>charonos.export</code></td><td><code>export_frame()</code>, <code>export_video()</code> (신뢰 플러그인 전용)</td></tr>
+    <tr><td><code>charonos.commands</code></td><td><code>register()</code>, <code>execute()</code>, <code>has()</code></td></tr>
+    <tr><td><code>charonos.events</code></td><td><code>connect(name, cb)</code> — startup, shutdown, media_opened/closed, playback_started/stopped, project_opened/saved, setting_changed 등</td></tr>
+    <tr><td><code>charonos.tasks</code></td><td><code>run()</code>, <code>cancel()</code>, <code>progress()</code> — 워커 스레드(GIL), Qt 위젯 접근 금지</td></tr>
+    <tr><td><code>charonos.settings</code></td><td><code>get()</code>, <code>set()</code>, <code>remove()</code> — 그룹 <code>plugins/&lt;id&gt;</code>로 격리</td></tr>
+    <tr><td><code>charonos.ui</code></td><td><code>add_menu_item()</code>, <code>add_toolbar_action()</code>, <code>add_dock()</code>, <code>add_label()</code>, <code>add_button()</code>, <code>show_message()</code> — 호스트가 위젯 소유</td></tr>
+  </table>
+  <div class="callout ok">
+    <p><strong>호스트 소유 UI:</strong> 호스트가 <code>QMenu</code>·<code>QAction</code>·<code>QDockWidget</code>·<code>QWidget</code>을 생성·소유하며, 플러그인은 반환된 위젯만 채웁니다. 헤드리스 테스트에서 <code>add_dock</code>은 <code>0</code>을 반환합니다.</p>
+  </div>
+</section>
+
+<section id="example">
+  <h2>예제</h2>
+  <p><code>VideoAnalyzer</code>는 <code>videoanalyzer.analyze</code> 명령을 등록하고, 호스트 소유 메뉴 항목을 추가하며, <code>charonos.media</code> 메타데이터를 읽고 <code>charonos.app.log</code>로 로그를 남깁니다. <code>activate()</code>는 매니페스트 <code>entry_point</code>이고 <code>shutdown()</code>은 언로드 시 호출됩니다.</p>
+  <pre><code># videoanalyzer.py
+import charonos
+from charonos import app, commands, media, ui
+
+def analyze(params: dict) -> dict:
+    clip = media.current_clip()
+    app.log(f"analyze: {clip.width}x{clip.height} @ {clip.fps}")
+    return {"width": clip.width, "height": clip.height, "fps": clip.fps}
+
+def activate() -> None:
+    commands.register("videoanalyzer.analyze", "Analyze current clip", analyze)
+    ui.add_menu_item("Tools", "Video Analyzer", lambda: ui.show_message("Ready"))
+
+def shutdown() -> None:
+    app.log("shutdown")</code></pre>
+</section>
+
+<section id="install">
+  <h2>설치·배포</h2>
+  <ol>
+    <li>플러그인 폴더에 <code>manifest.json</code>과 진입점 스크립트를 추가합니다.</li>
+    <li>폴더를 <code>.zip</code>으로 압축합니다(루트에 manifest 위치).</li>
+    <li>CHARONOS <strong>Edit → Plugins</strong> 플러그인 관리자에서 <code>Plugin ZIP (*.zip *.chplugin)</code>로 설치합니다.</li>
+    <li>외부 플러그인은 신뢰 경고 모달을 표시하며, 명시적 승인 후 설치됩니다.</li>
+  </ol>
+  <p>빌드: CMake 옵션 <code>CHARONOS_PYTHON=ON</code>(기본)과 <code>Python3_EXECUTABLE</code>, <code>pybind11_DIR</code>. Python3/pybind11이 없으면 수명주기 전용 null 런타임으로 폴백합니다. <code>scripts/package.ps1</code>이 <code>sdk/</code>를 <code>CHARONOS.exe</code> 옆에 스테이징합니다. Python 런타임 자체는 아직 번들되지 않아 대상 머신에 Python 3.14가 필요합니다(Phase-2 알려진 한계).</p>
+</section>
+
+<section id="compat">
+  <h2>호환성</h2>
+  <ul>
+    <li><code>api_version</code> 1; 호스트 1.2.7.</li>
+    <li>마이너 버전 내 추가 필드/메서드는 허용; 다른 메이저는 거부.</li>
+    <li>알 수 없는 매니페스트 필드는 무시; 임의 권한 문자열 허용(정보 전용).</li>
+    <li>P1은 플러그인 데이터를 <code>.frvm</code> v8에 영속하지 않습니다.</li>
+  </ul>
+</section>
+
+<section id="debug">
+  <h2>디버깅</h2>
+  <ul>
+    <li>플러그인별 로그: <code>&lt;plugin data&gt;/logs/&lt;id&gt;.log</code></li>
+    <li>가져오기 진단: <code>PYTHONVERBOSE=1</code> / <code>PYTHONFAULTHANDLER=1</code></li>
+    <li><code>plugin_python_test</code>가 실제 <code>PythonPluginRuntime</code>으로 <code>VideoAnalyzer</code>를 로드해 명령 등록과 실제 미디어 메타데이터를 검증합니다.</li>
+  </ul>
+  <div class="callout warn">
+    <p><strong>실패 격리:</strong> 플러그인이 로드 중 예외를 던지면 <code>Failed</code>로 표시·기록되고 <code>pluginFailed</code> 신호가 발생하며, 앱 시작은 계속됩니다. 깨진 플러그인이 CHARONOS 시작을 막지 않습니다.</p>
+  </div>
+</section>
+
+<footer>
+  CHARONOS Plugin Development Policy · API v1 · 문서 경로: <code>docs/PLUGIN_GUIDE.html</code>
+</footer>
+
+</div>
+</body>
+</html>

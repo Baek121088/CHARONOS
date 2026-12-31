@@ -7,10 +7,12 @@
 #include <QVector>
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -27,6 +29,15 @@ public:
 
     const MediaInfo& info() const { return m_info; }
     int64_t frameCount() const { return m_info.frameCount; }
+    // Resizes a mutable source (the 2D animation canvas). Returns false for decoded media.
+    bool setFrameCount(int64_t count) {
+        std::lock_guard lock(m_mutex);  // workers read m_info (fps/frameCount) concurrently
+        if (!m_source || !m_source->setFrameCount(count)) return false;
+        m_info = m_source->info();
+        m_rangeEnd = m_info.frameCount - 1;
+        m_failed.clear();  // new frames get a fresh decode attempt
+        return true;
+    }
 
     FrameCache::Ptr frame(int64_t index) { return m_cache->get(m_keyBase + index); }
     bool isCached(int64_t index) const { return m_cache->contains(m_keyBase + index); }
@@ -66,5 +77,9 @@ private:
     static constexpr int kIdleReleaseSeconds = 20;
     bool m_released = false;  // the source's decoder was released while idle
     std::unordered_set<int64_t> m_inFlight;
-    std::unordered_set<int64_t> m_failed;
+    struct FailedFrame {
+        int attempts = 0;
+        std::chrono::steady_clock::time_point nextTry{};
+    };
+    std::unordered_map<int64_t, FailedFrame> m_failed;  // bounded retries, then a black placeholder
 };

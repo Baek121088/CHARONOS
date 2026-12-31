@@ -5,8 +5,9 @@
 #include <QString>
 #include <QStringList>
 
-// Line icons drawn from inline SVG (24x24 grid, 1.6px rounded strokes), tinted per state
-// so they follow the palette instead of shipping coloured artwork.
+// Lucide icons (https://lucide.dev) drawn from inline SVG on a 24x24 grid with rounded 1.6px
+// strokes. Icons are tinted from the palette and rendered through a QIconEngine at the exact
+// device pixel ratio, so they stay sharp at every Windows display scale.
 //
 // Every glyph is normalised when it is first drawn: its ink box is measured and the glyph is
 // scaled and centred so the larger side is the same for all icons (17 of 24 units), with the
@@ -15,7 +16,7 @@
 namespace Icons {
 
 QIcon icon(const QString& name);
-QPixmap pixmap(const QString& name, const QColor& color, int size, qreal dpr = 2.0);
+QPixmap pixmap(const QString& name, const QColor& color, int size, qreal dpr = 0.0);
 QRectF inkBounds(const QString& name);  // normalised ink box on the 24 grid (QA)
 QStringList names();
 

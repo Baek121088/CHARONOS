@@ -1,0 +1,9 @@
+{
+  "id": "org.charonos.maya",
+  "name": "Maya",
+  "version": "1.0.0",
+  "api_version": 1,
+  "host_min_version": "1.2.7",
+  "entry_point": "maya_plugin:activate",
+  "permissions": ["official", "ui:maya", "bridge:maya"]
+}

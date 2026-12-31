@@ -37,14 +37,14 @@ struct PanelInfo {
     bool fullOnly;
 };
 
-// What a new install shows: Project View and the Default Timeline panel (plus the viewer's own
+// What a new install shows: Project View and the Session (Properties) panel (plus the viewer's own
 // scrub and transport bars). Every other tool starts hidden and is one click away in Window.
 const PanelInfo kPanels[] = {
     { "projectPanel", "Project View", "프로젝트 뷰", true, false },
-    { "sourcesPanel", "Default Timeline (Sources / Properties)", "Default Timeline (소스 / 속성)", true, false },
+    { "sourcesPanel", "Session (Properties)", "세션 (속성)", true, false },
     { "scrubBar", "Scrub Bar (under the viewer)", "재생 바 (뷰어 아래)", true, false },
     { "transport", "Transport Bar (play controls)", "재생 컨트롤 바", true, false },
-    { "toolStrip", "Annotation Toolbar", "주석 도구 막대", false, false },
+    { "toolStrip", "Annotation Toolbar", "주석 도구 막대", true, false },
     { "clipBar", "Clip Bar (source range)", "클립 바 (소스 범위)", false, false },
     { "timelineVisible", "Timeline Editor (multi-track)", "타임라인 편집기 (멀티 트랙)", false, true },
 };
@@ -75,7 +75,7 @@ void SetupWizard::writePanelDefaults(bool toolbar, bool clipBar, bool scrubBar, 
 void SetupWizard::applyDefaults()
 {
     QSettings s;
-    if (!s.contains("layout/projectPanel")) writePanelDefaults(false, false, true, true, false);
+    if (!s.contains("layout/projectPanel")) writePanelDefaults(true, false, true, true, false);
     if (!s.contains("cacheBudgetBytes") && !s.contains("cache/preset")) s.setValue("cache/preset", 1);
     s.setValue("setup/version", kSetupVersion);
 }
@@ -85,12 +85,17 @@ SetupWizard::SetupWizard(QWidget* parent)
 {
     setObjectName("SetupWizard");
     QSettings s;
-    m_korean = s.value("ui/language", QLocale::system().language() == QLocale::Korean ? "ko" : "en").toString() == "ko";
+    m_lang = Lang::fromCode(s.value("ui/language", Lang::code(Lang::systemDefault())).toString());
     for (const PanelInfo& p : kPanels) m_panels[QString::fromLatin1(p.key)] = s.value(QStringLiteral("layout/") + p.key, p.def).toBool();
-    // An upgrade from 1.1 keeps what was there, except that the extra tools start hidden.
-    m_panels["toolStrip"] = false;
-    m_panels["clipBar"] = false;
-    m_panels["timelineVisible"] = false;
+    // Upgrades preserve old behavior (extra tools hidden); new installs and factory resets
+    // explicitly enable the annotation toolbar.
+    if (s.value("setup/version", 0).toInt() >= kSetupVersion) {
+        m_panels["toolStrip"] = false;
+        m_panels["clipBar"] = false;
+        m_panels["timelineVisible"] = false;
+    } else {
+        m_panels["toolStrip"] = true;
+    }
     m_panels["projectPanel"] = true;
     m_panels["sourcesPanel"] = true;
     m_cachePreset = std::clamp(s.value("cache/preset", 1).toInt(), 0, 2);
@@ -98,10 +103,10 @@ SetupWizard::SetupWizard(QWidget* parent)
     m_trimMinimized = s.value("memory/trimWhenMinimized", true).toBool();
     m_hardware = s.value("decode/hardware", true).toBool();
     m_updates = s.value("update/autoCheck", true).toBool();
-    m_mcp = s.value("ai/mcpEnabled", true).toBool();
+    m_mcp = s.value("ai/mcpConsent", false).toBool() && s.value("ai/mcpEnabled", false).toBool();
     m_drawingMode = s.value("drawing/mode", false).toBool();
     m_exportDir = s.value("export/dir", Platform::exportDir()).toString();
-    if (m_exportDir.startsWith(QLatin1String("F:/Codex"))) m_exportDir = Platform::exportDir();  // 1.1's developer default
+    if (m_exportDir.isEmpty() || !QDir(m_exportDir).exists()) m_exportDir = Platform::exportDir();  // never offer a stale folder
 
     resize(820, 540);
     setMinimumSize(640, 460);
@@ -110,7 +115,7 @@ SetupWizard::SetupWizard(QWidget* parent)
 
 void SetupWizard::rebuild()
 {
-    Lang::set(m_korean ? Lang::Korean : Lang::English);
+    Lang::set(m_lang);
     setWindowTitle(L("Setup", "초기 설정"));  // the platform adds the product name
     delete layout();
     delete m_body;
@@ -179,7 +184,7 @@ void SetupWizard::rebuild()
 
     connect(skip, &QPushButton::clicked, this, [this] {
         applyDefaults();
-        QSettings().setValue("ui/language", m_korean ? "ko" : "en");
+        QSettings().setValue("ui/language", Lang::code(m_lang));
         QSettings().setValue("drawing/mode", m_drawingMode);
         accept();
     });
@@ -227,20 +232,23 @@ QWidget* SetupWizard::welcomePage()
               "애니메이터를 위한 프레임 단위 레퍼런스 리뷰 도구입니다. 몇 가지만 정하면 바로 시작할 수 있고, 모든 설정은 나중에 바꿀 수 있습니다."),
             v);
     auto* group = new QButtonGroup(page);
-    for (const auto& [korean, label, hint] : { std::tuple{ false, QStringLiteral("English"), QStringLiteral("Menus and dialogs in English") },
-                                               std::tuple{ true, QStringLiteral("한국어"), QStringLiteral("메뉴와 대화 상자를 한국어로 표시") } }) {
+    for (const auto& [langChoice, label, hint] : {
+             std::tuple{ Lang::English, QStringLiteral("English"), QStringLiteral("Menus and dialogs in English") },
+             std::tuple{ Lang::Korean, QStringLiteral("한국어"), QStringLiteral("메뉴와 대화 상자를 한국어로 표시") },
+             std::tuple{ Lang::Japanese, QStringLiteral("日本語"), QStringLiteral("メニューとダイアログを日本語で表示") },
+             std::tuple{ Lang::Chinese, QStringLiteral("简体中文"), QStringLiteral("使用简体中文显示菜单和对话框") } }) {
         auto* r = new QRadioButton(label);
         r->setObjectName("BigChoice");
-        r->setChecked(m_korean == korean);
+        r->setChecked(m_lang == langChoice);
         group->addButton(r);
         auto* d = new QLabel(hint);
         d->setObjectName("Muted");
-        d->setContentsMargins(28, 0, 0, 8);
+        d->setContentsMargins(28, 0, 0, 6);
         v->addWidget(r);
         v->addWidget(d);
-        connect(r, &QRadioButton::toggled, this, [this, korean = korean](bool on) {
-            if (!on || m_korean == korean) return;
-            m_korean = korean;
+        connect(r, &QRadioButton::toggled, this, [this, langChoice = langChoice](bool on) {
+            if (!on || m_lang == langChoice) return;
+            m_lang = langChoice;
             QTimer::singleShot(0, this, &SetupWizard::rebuild);  // not from inside the button's own signal
         });
     }
@@ -254,8 +262,8 @@ QWidget* SetupWizard::workspacePage()
     auto* v = new QVBoxLayout(page);
     v->setContentsMargins(0, 0, 0, 0);
     heading(L("Choose what is on screen", "처음 화면에 표시할 패널"),
-            L("CHARONOS starts clean: Project View and the Default Timeline panel. Turn tools on now, or any time from the Window menu.",
-              "CHARONOS는 프로젝트 뷰와 Default Timeline 패널만으로 깔끔하게 시작합니다. 다른 도구는 지금 켜거나, 나중에 언제든 창 메뉴에서 켜고 끌 수 있습니다."),
+            L("CHARONOS starts clean: Project View and the Session (Properties) panel. Turn tools on now, or any time from the Window menu.",
+              "CHARONOS는 프로젝트 뷰와 세션(속성) 패널만으로 깔끔하게 시작합니다. 다른 도구는 지금 켜거나, 나중에 언제든 창 메뉴에서 켜고 끌 수 있습니다."),
             v);
     for (const PanelInfo& p : kPanels) {
         if (p.fullOnly && Edition::lite) continue;
@@ -418,7 +426,7 @@ QWidget* SetupWizard::readyPage()
     }
     auto* tutorial = new QPushButton(L("Open User Guide (HTML)", "사용 설명서 열기 (HTML)"));
     connect(tutorial, &QPushButton::clicked, this, [this] {
-        const QString path = QDir(QApplication::applicationDirPath()).filePath(QStringLiteral("docs/CHARONOS-User-Guide.html"));
+        const QString path = QDir(QApplication::applicationDirPath()).filePath(QStringLiteral("docs/USER-GUIDE.html"));
         QDesktopServices::openUrl(QUrl::fromLocalFile(path));
     });
     v->addWidget(tutorial, 0, Qt::AlignLeft);
@@ -435,7 +443,7 @@ void SetupWizard::go(int page)
 void SetupWizard::finish()
 {
     QSettings s;
-    s.setValue("ui/language", m_korean ? "ko" : "en");
+    s.setValue("ui/language", Lang::code(m_lang));
     s.setValue("drawing/mode", m_drawingMode);
     writePanelDefaults(m_panels.value("toolStrip"), m_panels.value("clipBar"), m_panels.value("scrubBar", true),
                        m_panels.value("transport", true), m_panels.value("timelineVisible"));
@@ -445,7 +453,10 @@ void SetupWizard::finish()
     s.setValue("memory/trimWhenMinimized", m_trimMinimized);
     s.setValue("decode/hardware", m_hardware);
     s.setValue("update/autoCheck", m_updates);
-    if (!Edition::lite) s.setValue("ai/mcpEnabled", m_mcp);
+    if (!Edition::lite) {
+        s.setValue("ai/mcpEnabled", m_mcp);
+        s.setValue("ai/mcpConsent", m_mcp);
+    }
     if (!m_exportDir.isEmpty()) {
         QDir().mkpath(m_exportDir);
         s.setValue("export/dir", m_exportDir);

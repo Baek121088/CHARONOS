@@ -81,15 +81,13 @@ QColor videoColor(const TimelineClip& c, bool offline)
 {
     if (offline) return QColor(0x5a, 0x3a, 0x38);
     if (c.color.isValid()) return c.color.darker(135);
-    const int hue = 200 + int(qHash(c.sourceId) % 50u);  // blues, a little different per source
-    return QColor::fromHsv(hue, 80, 122);
+    return QColor(0x40, 0x3f, 0x3c);  // graphite: the editor stays monochrome
 }
 
 QColor audioColor(const TimelineClip& c)
 {
     if (c.color.isValid()) return c.color.darker(150);
-    const int hue = 135 + int(qHash(c.sourceId) % 25u);
-    return QColor::fromHsv(hue, 75, 92);
+    return QColor(0x33, 0x32, 0x2f);
 }
 
 // Gain line: -40 dB at the bottom, +12 dB at the top of an audio clip.
@@ -586,7 +584,7 @@ public:
         const QRectF box(0, rowY(r), kGutter, r.h);
         const bool lockedRow = r.kind == kRowNote ? doc.noteTracks.value(r.track).locked
                                                   : tl::trackLocked(doc, r.kind == kRowVideo ? Kind::Video : Kind::Audio, r.track);
-        p.fillRect(box, r.kind == kRowNote ? QColor(0x23, 0x22, 0x26) : r.kind == kRowVideo ? QColor(0x22, 0x24, 0x28) : QColor(0x21, 0x26, 0x23));
+        p.fillRect(box, r.kind == kRowNote ? QColor(0x25, 0x24, 0x22) : r.kind == kRowVideo ? QColor(0x23, 0x22, 0x20) : QColor(0x21, 0x20, 0x1e));
         p.setPen(QPen(Pal::divider, 1));
         p.drawLine(QPointF(0, box.bottom() - 0.5), QPointF(kGutter, box.bottom() - 0.5));
         QString name;
@@ -596,7 +594,7 @@ public:
         } else {
             name = tl::trackName(doc, r.kind == kRowVideo ? Kind::Video : Kind::Audio, r.track);
         }
-        p.setFont(uiFont(r.kind == kRowNote ? 10 : 11, true));
+        p.setFont(uiFont(r.kind == kRowNote ? 11 : 12, true));
         p.setPen(lockedRow ? Pal::textFaint : Pal::text);
         const QRectF nameBox(10, box.top(), kGutter - 10 - buttonCount(r.kind) * 22 - 6, box.height());
         p.drawText(nameBox, Qt::AlignVCenter | Qt::AlignLeft, QFontMetrics(p.font()).elidedText(name, Qt::ElideRight, int(nameBox.width())));
@@ -698,7 +696,8 @@ public:
             const double gain = c.muted ? 0.0 : std::min(2.0, dbToGain(c.gainDb));
             const QRectF wave = r.adjusted(1, 12, -1, -2);
             const double mid = wave.center().y();
-            p.setPen(QPen(c.muted ? QColor(150, 150, 150, 120) : QColor(0xa8, 0xe0, 0xb4, 210), 1));
+            p.setPen(QPen(c.muted ? QColor(Pal::textFaint.red(), Pal::textFaint.green(), Pal::textFaint.blue(), 120)
+                              : QColor(Pal::text.red(), Pal::text.green(), Pal::text.blue(), 210), 1));
             const int x0 = int(std::max(wave.left(), double(kGutter))), x1 = int(std::min(wave.right(), double(width())));
             const int bins = int(src->peaks.size());
             for (int x = x0; x <= x1; ++x) {
@@ -749,7 +748,23 @@ public:
                 p.drawPixmap(QPointF(x, text.top() + 2), Icons::pixmap("link", QColor(255, 255, 255, 170), 11, devicePixelRatioF()));
                 x += 14;
             }
-            p.drawText(QRectF(x, text.top(), text.right() - x, 14), Qt::AlignLeft | Qt::AlignTop, fm.elidedText(title, Qt::ElideMiddle, int(text.right() - x)));
+            // 1.2.9: "fx" chip when the clip has adjustments; dim while they are bypassed / all off.
+            double titleRight = text.right();
+            if (c.isVideo() && !c.adjust.isEmpty() && r.width() > 48) {
+                const bool live = adjust::changesColour(c.adjust) || adjust::opacityFactor(c.adjust) < 1.0;
+                const QRectF chip(r.right() - 24, r.top() + 3, 20, 13);
+                p.setPen(QPen(QColor(255, 255, 255, live ? 220 : 90), 1));
+                p.setBrush(QColor(0, 0, 0, live ? 110 : 60));
+                p.drawRoundedRect(chip, 3, 3);
+                p.setFont(uiFont(9, true));
+                p.setPen(QColor(255, 255, 255, live ? 235 : 110));
+                p.drawText(chip, Qt::AlignCenter, QStringLiteral("fx"));
+                p.setFont(uiFont(11, sel));
+                p.setPen(offline ? QColor(0xff, 0xb0, 0xa8) : Pal::textStrong);
+                titleRight = std::min(titleRight, chip.left() - 4);
+            }
+            p.drawText(QRectF(x, text.top(), std::max(0.0, titleRight - x), 14), Qt::AlignLeft | Qt::AlignTop,
+                       fm.elidedText(title, Qt::ElideMiddle, int(std::max(0.0, titleRight - x))));
             QStringList badges;
             if (c.isVideo()) {
                 badges << QStringLiteral("%1–%2").arg(s.in).arg(s.last());
@@ -855,7 +870,7 @@ public:
         for (const Row& r : rs) {
             const QRectF rr = rowRect(r);
             if (rr.bottom() < kRuler || rr.top() > height()) continue;
-            QColor bg = r.kind == kRowNote ? QColor(0x1d, 0x1c, 0x20) : r.kind == kRowVideo ? QColor(0x1b, 0x1c, 0x1f) : QColor(0x19, 0x1c, 0x1a);
+            QColor bg = r.kind == kRowNote ? QColor(0x20, 0x1f, 0x1e) : r.kind == kRowVideo ? QColor(0x1d, 0x1c, 0x1a) : QColor(0x1a, 0x19, 0x17);
             if (dropRow >= 0 && rs.value(dropRow).kind == r.kind && rs.value(dropRow).track == r.track) bg = bg.lighter(130);
             p.fillRect(rr, bg);
             const bool lockedRow = r.kind == kRowNote ? d.noteTracks.value(r.track).locked
@@ -1263,8 +1278,13 @@ public:
             const qint64 f = qint64(std::llround(frameAtX(pos.x())));
             live = doc;
             TimelineClip* x = live.clip(pressUid);
-            if (fadeSide < 0) x->fadeIn = int(std::clamp<qint64>(f - s.start, 0, s.count - x->fadeOut));
-            else x->fadeOut = int(std::clamp<qint64>(s.end() - f, 0, s.count - x->fadeIn));
+            if (fadeSide < 0) {
+                const int64_t hi = std::max<int64_t>(0, s.count - x->fadeOut);
+                x->fadeIn = int(std::clamp<qint64>(f - s.start, 0, hi));
+            } else {
+                const int64_t hi = std::max<int64_t>(0, s.count - x->fadeIn);
+                x->fadeOut = int(std::clamp<qint64>(s.end() - f, 0, hi));
+            }
             QToolTip::showText(e->globalPosition().toPoint(), QStringLiteral("%1 %2 f").arg(fadeSide < 0 ? L("Fade in", "페이드 인") : L("Fade out", "페이드 아웃"))
                                    .arg(fadeSide < 0 ? x->fadeIn : x->fadeOut), this);
             update();
@@ -1669,7 +1689,7 @@ TimelineEditor::TimelineEditor(QWidget* parent)
     auto* bar = new QWidget;
     bar->setObjectName("PanelHeader");
     bar->setAttribute(Qt::WA_StyledBackground);
-    bar->setFixedHeight(34);
+    bar->setFixedHeight(32);
     auto* h = new QHBoxLayout(bar);
     h->setContentsMargins(10, 0, 8, 0);
     h->setSpacing(3);
@@ -2022,15 +2042,33 @@ void TimelineEditor::pasteAtPlayhead()
     for (const TimelineClip& x : c.clipboard) first = std::min<qint64>(first, tl::span(x, c.len()).start);
     QHash<QString, QString> renamed;
     for (const TimelineClip& x : c.clipboard) renamed[x.uid] = TimelineClip::newUid();
+    // Keep linked pairs consistent: if either half sits on a locked track, skip the whole pair.
+    QSet<QString> blocked;
+    for (const TimelineClip& x : c.clipboard)
+        if (tl::trackLocked(c.doc, x.kind, x.track)) {
+            blocked.insert(x.uid);
+            if (!x.link.isEmpty()) blocked.insert(x.link);
+        }
+    for (const TimelineClip& x : c.clipboard)
+        if (blocked.contains(x.link)) blocked.insert(x.uid);
     TimelineDoc next = c.doc;
     QVector<TimelineClip> pasted;
+    bool skippedLocked = false;
     for (TimelineClip x : c.clipboard) {
         if (!c.sources.contains(x.sourceId)) continue;
+        if (blocked.contains(x.uid)) {
+            skippedLocked = true;
+            continue;
+        }
         const tl::Span s = tl::span(x, c.len());
         x.uid = renamed[x.uid];
         x.link = renamed.value(x.link);
         x.start = c.current + (s.start - first);
         pasted << x;
+    }
+    if (pasted.isEmpty()) {
+        if (skippedLocked) emit lockedEditSkipped();
+        return;
     }
     for (const TimelineClip& x : pasted) {
         const tl::Span s = tl::span(x, c.len());
@@ -2044,6 +2082,7 @@ void TimelineEditor::pasteAtPlayhead()
     }
     tl::normalize(next, c.len());
     c.commit(next, L("Paste", "붙여넣기"), select);
+    if (skippedLocked) emit lockedEditSkipped();
 }
 
 bool TimelineEditor::closeGapAtPlayhead()

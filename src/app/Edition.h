@@ -14,10 +14,16 @@ constexpr bool lite = false;
 
 inline QString productName() { return lite ? QStringLiteral("CHARONOS Lite") : QStringLiteral("CHARONOS"); }
 // QSettings application name: Lite keeps its own layout and preferences.
-inline QString settingsName() { return lite ? QStringLiteral("CHRONOS-Lite") : QStringLiteral("CHRONOS"); }
+inline QString settingsName() { return lite ? QStringLiteral("CHARONOS-Lite") : QStringLiteral("CHARONOS"); }
 
-// Releases (and the update check) live here.
-inline QString repository() { return QStringLiteral("youneo25/CHARONOS"); }
+// Releases (and the update check) live in this repository. CMake injects CHARONOS_REPOSITORY
+// (default: Baek121088/CHARONOS); override it with -DCHARONOS_REPOSITORY=owner/name for a fork.
+#ifndef CHARONOS_REPOSITORY
+#define CHARONOS_REPOSITORY "Baek121088/CHARONOS"
+#endif
+inline QString repository() { return QStringLiteral(CHARONOS_REPOSITORY); }
 inline QString releasesPage() { return QStringLiteral("https://github.com/%1/releases").arg(repository()); }
+inline QString downloadPage() { return QStringLiteral("https://baek121088.github.io/CHARONOS/#download"); }
 
 } // namespace Edition
+

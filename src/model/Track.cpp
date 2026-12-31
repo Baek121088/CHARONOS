@@ -52,12 +52,15 @@ Track Track::fromJson(const QJsonObject& o)
     t.id = o.value("id").toString();
     t.name = o.value("name").toString();
     t.color = QColor::fromString(o.value("color").toString("#f2c94c"));
-    const QJsonObject pts = o.value("points").toObject();
-    for (auto it = pts.begin(); it != pts.end(); ++it) {
-        const QJsonArray a = it.value().toArray();
-        if (a.size() == 2) t.points[it.key().toInt()] = QPointF(a[0].toDouble(), a[1].toDouble());
-    }
-    for (const QJsonValue& v : o.value("keys").toArray()) t.keys.insert(v.toInt());
+      const QJsonObject pts = o.value("points").toObject();
+      for (auto it = pts.begin(); it != pts.end() && t.points.size() < 1000000; ++it) {
+          const QJsonArray a = it.value().toArray();
+          if (a.size() == 2) t.points[it.key().toInt()] = QPointF(a[0].toDouble(), a[1].toDouble());
+      }
+      for (const QJsonValue& v : o.value("keys").toArray()) {
+          if (t.keys.size() >= 1000000) break;
+          t.keys.insert(v.toInt());
+      }
     t.createdFrame = o.value("createdFrame").toInt(-1);
     t.createdFrame = t.creationFrame();
     t.visible = o.value("visible").toBool(true);

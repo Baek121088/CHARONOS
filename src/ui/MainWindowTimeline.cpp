@@ -111,7 +111,7 @@ QVector<MainWindow::PlacedLayer> MainWindow::visibleLayers(int64_t global) const
     // Everything under an opaque, normal, full-frame clip is hidden: don't decode it.
     for (int i = int(out.size()) - 1; i > 0; --i) {
         const TimelineClip& c = *out[i].clip;
-        if (c.opacity >= 0.999 && c.blend == BlendMode::Normal && out[i].rect.adjusted(-0.5, -0.5, 0.5, 0.5).contains(full)) {
+        if (c.opacity * adjust::opacityFactor(fxAt(&c, c.sourceId, out[i].local)) >= 0.999 && c.blend == BlendMode::Normal && out[i].rect.adjusted(-0.5, -0.5, 0.5, 0.5).contains(full)) {
             out.remove(0, i);
             break;
         }
@@ -139,7 +139,8 @@ void MainWindow::updateLayers(const Loc& loc)
         Viewport::Layer l;
         l.frame = p.server->frame(p.local);
         l.rect = p.rect;
-        l.opacity = float(p.clip->opacity);
+        l.adjust = fxAt(p.clip, p.clip->sourceId, p.local);  // source + clip fx, keyed amounts at this frame
+        l.opacity = float(p.clip->opacity * adjust::opacityFactor(l.adjust));
         l.blend = p.clip->blend;
         if (m_filter.mode == AnalysisFilter::Mode::MovingSilhouette) {
             l.reference = m_plates.value(p.clip->sourceId);
@@ -148,7 +149,9 @@ void MainWindow::updateLayers(const Loc& loc)
             l.reference = p.server->frame(p.local - 1);
         }
         (passedPrimary ? above : below) << l;
-        key << QStringLiteral("%1:%2:%3%4").arg(p.clip->uid).arg(p.local).arg(l.frame ? 1 : 0).arg(l.reference ? 1 : 0);
+        // Opacity, blend and adjustments are part of the key, so editing them redraws the layer.
+        key << QStringLiteral("%1:%2:%3%4:%5:%6:%7").arg(p.clip->uid).arg(p.local).arg(l.frame ? 1 : 0).arg(l.reference ? 1 : 0)
+                   .arg(l.opacity).arg(int(l.blend)).arg(adjust::signature(l.adjust));
     }
     m_layerSources = sources;
     if (extra != m_layerExtra) {
@@ -314,17 +317,7 @@ void MainWindow::markClip()
         first = s.start;
         last = s.end() - 1;
     }
-    if (m_soloId.isEmpty()) {
-        m_project.timeline.loopIn = int(first);
-        m_project.timeline.loopOut = int(last);
-        m_project.timeline.loopEnabled = true;
-        setDirty(true);
-    } else {
-        m_soloIn = first;
-        m_soloOut = last;
-        m_soloLoop = true;
-    }
-    updateLoopUi();
+    commitLoop({ true, first, last });
     showToast(L("In / Out = clip  %1 – %2", "In / Out = 클립  %1 – %2").arg(first).arg(last));
 }
 
@@ -463,6 +456,7 @@ void MainWindow::buildTimelineMenu()
     }
     QMenu* menu = menuBar()->addMenu(L("Timeline", "타임라인"));
     menu->setObjectName("TimelineMenu");
+    m_timelineMenu = menu;
     auto editor = [this] {
         if (m_editorStale) refreshTimelineEditor(true);
         m_editor->setCurrent(m_soloId.isEmpty() ? m_current : -1);

@@ -106,6 +106,7 @@ signals:
     void noteSelected(QString sourceId, QString key);
     void noteMoved(QString sourceId, QString key, int newFirst, int newLane);
     void noteTrimmed(QString sourceId, QString key, int newFirst, int newLast);
+    void lockedEditSkipped();  // a paste/edit touched a locked track and was ignored
     void noteSplit(QString sourceId, QString key, int frame);
     void noteErased(QString sourceId, QString key);
     void noteDuplicated(QString sourceId, QString key, int newFirst);

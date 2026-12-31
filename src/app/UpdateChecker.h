@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ReleaseInfo.h"
+
 #include <QObject>
 #include <QString>
 
@@ -12,16 +14,7 @@ class QWidget;
 class UpdateChecker : public QObject {
     Q_OBJECT
 public:
-    struct Release {
-        QString tag;        // "v1.2.0"
-        QString version;    // "1.2.0"
-        QString name;
-        QString notes;      // Markdown
-        QString page;       // release page
-        QString assetName;  // the download for this edition and platform (may be empty)
-        QString assetUrl;
-        qint64 assetSize = 0;
-    };
+    using Release = ReleaseInfo::Release;
 
     explicit UpdateChecker(QWidget* window);
 
@@ -39,6 +32,7 @@ private:
     void handle(const QByteArray& json, const QString& error, bool manual);
     void prompt(const Release& release, bool manual);
     void install(const Release& release);
+    void downloadAndRun(const Release& release);
 
     QWidget* m_window;
     QNetworkAccessManager* m_net = nullptr;

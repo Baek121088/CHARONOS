@@ -182,11 +182,16 @@ void normalize(TimelineDoc& doc, const LengthFn& len)
         c.opacity = std::clamp(c.opacity, 0.0, 1.0);
         c.scale = std::clamp(c.scale, 0.01, 20.0);
         c.gainDb = std::clamp(c.gainDb, -60.0, 24.0);
-        c.fadeIn = std::max(0, c.fadeIn);
-        c.fadeOut = std::max(0, c.fadeOut);
         const TrackKey k = keyOf(c);
         if (c.start < 0) c.start = ends.count(k) ? ends[k] : 0;  // 1.0: back to back
-        ends[k] = std::max(ends[k], span(c, len).end());
+        const Span s = span(c, len);
+        const int maxFade = int(std::min<int64_t>(s.count, std::numeric_limits<int>::max()));
+        c.fadeIn = std::clamp(c.fadeIn, 0, maxFade);
+        c.fadeOut = std::clamp(c.fadeOut, 0, maxFade);
+        // Trimming can leave fades longer than the clip; shorten the later fade so the envelope
+        // stays valid (the fade drag's high bound must never be negative).
+        if (int64_t(c.fadeIn) + c.fadeOut > s.count) c.fadeOut = std::max(0, int(s.count) - c.fadeIn);
+        ends[k] = std::max(ends[k], s.end());
         ensureTrack(doc, c.kind, c.track);
     }
     if (doc.videoTracks.isEmpty()) doc.videoTracks << TrackState{};
