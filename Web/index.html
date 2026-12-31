@@ -208,6 +208,33 @@ button {
 }
 
 /* Header */
+.news {
+  position: relative;
+  z-index: 1;
+  display: block;
+  padding: 9px 16px;
+  background: var(--accent);
+  color: var(--bg);
+  font-size: 0.86rem;
+  line-height: 1.5;
+  text-align: center;
+  text-decoration: none;
+  transition: background 0.3s var(--ease);
+}
+
+.news:hover {
+  background: var(--accent-hover);
+}
+
+.news:focus-visible {
+  outline: 2px solid var(--bg);
+  outline-offset: -4px;
+}
+
+.news strong {
+  margin-right: 6px;
+}
+
 .header {
   position: sticky;
   top: 0;
@@ -1716,6 +1743,11 @@ button:focus-visible,
   </div>
 </aside>
 
+<a href="https://github.com/Baek121088/CHARONOS2" target="_blank" rel="noopener" class="news">
+  <strong>CHARONOS 2.0</strong>
+  <span data-i18n="news">개발은 이제 2.0에서 계속됩니다. 새 버전 보러 가기 →</span>
+</a>
+
 <header class="header" id="site-header">
   <div class="header__inner">
     <a href="#" class="header__logo wordmark">
@@ -2171,6 +2203,7 @@ button:focus-visible,
   const I18N = {
     ko: {
       skip_main: '본문으로 건너뛰기',
+      news: '개발은 이제 2.0에서 계속됩니다. 새 버전 보러 가기 →',
       nav_features: '기능',
       nav_philosophy: '철학',
       nav_download: '다운로드',
@@ -2256,6 +2289,7 @@ button:focus-visible,
     },
     en: {
       skip_main: 'Skip to content',
+      news: 'Development continues in 2.0. See the new version →',
       nav_features: 'Features',
       nav_philosophy: 'Philosophy',
       nav_download: 'Download',

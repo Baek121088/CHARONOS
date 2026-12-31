@@ -106,7 +106,7 @@ Single self-contained `index.html` file. Modern, clean CSS with custom propertie
 
 ## Open Questions
 
-1. **Download URL:** `https://github.com/youneo25/CHARONOS/releases` (confirmed from README)
+1. **Download URL:** `https://github.com/Baek121088/CHARONOS/releases` (confirmed from README)
 2. **Screenshots:** Placeholder shapes for V1; real UI screenshots are a follow-up
 3. **Logo:** Text-based wordmark "CHARONOS" for V1
 4. **License info:** Include MIT / GPL-3.0 license summary in footer

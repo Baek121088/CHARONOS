@@ -74,7 +74,7 @@ Engine: CHARONOS 1.2.6 (built-in MCP server, 39 tools) driven over stdio JSON-RP
 - Tracking (`track_point`) loses fast/thin features frame-to-frame (single-sample result) — feature works but is unreliable on sparse synthetic art.
 
 ## F. Deliverables
-- Native project: `C:\Users\kamo1\Documents\CHARONOS\bounce\MCP_BouncingBall_Test.frvm`
-- Final MP4: `C:\Users\kamo1\Documents\CHARONOS\bounce\MCP_BouncingBall_Test.mp4`
-- Contact sheet: `C:\Users\kamo1\Documents\CHARONOS\bounce\contact_sheet.png`
-- Copies: `F:\CHARONOS_Work\Web\` and `C:\Users\kamo1\Videos\CHARONOS Exports\`
+- Native project: `%USERPROFILE%\Documents\CHARONOS\bounce\MCP_BouncingBall_Test.frvm`
+- Final MP4: `%USERPROFILE%\Documents\CHARONOS\bounce\MCP_BouncingBall_Test.mp4`
+- Contact sheet: `%USERPROFILE%\Documents\CHARONOS\bounce\contact_sheet.png`
+- Copies: `Web\` and `%USERPROFILE%\Videos\CHARONOS Exports\`
